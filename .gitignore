@@ -1,0 +1,17 @@
+/target/
+
+# Local developer settings and credentials
+/.vscode/
+/.idea/
+/.codex/
+.env
+.env.*
+*.log
+
+# Runtime files when VETO_HOME points inside the checkout
+domains.txt
+rules.lock
+lifecycle.lock
+route.lock
+background.session
+proxy-backup.txt
