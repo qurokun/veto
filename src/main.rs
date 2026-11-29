@@ -2,10 +2,10 @@ use anyhow::{Context, Result, bail, ensure};
 #[cfg(windows)]
 mod ui;
 use veto::{
-    policy::{Store, domain, matched},
+    policy::{domain, matched},
     probe,
 };
-const HELP: &str = "veto start | stop             Start or stop the managed proxy and guard
+const HELP: &str = "veto start [--lock MINUTES] | stop   Start or stop blocking
 veto | veto ui                Open the GPUI management window
 veto block DOMAIN_OR_URL | unblock DOMAIN_OR_URL | list
 veto check DOMAIN [PORT]      Compare the saved rule to a real proxy CONNECT
@@ -18,48 +18,39 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if matches!(args.as_slice(), [] | ["ui"]) {
         unsafe { windows_sys::Win32::System::Console::FreeConsole() };
-        let guard = match veto::lifecycle::AuthorizedGuard::authorize() {
-            Ok(guard) => guard,
-            Err(error) => {
-                use windows_sys::Win32::{
-                    Foundation::ERROR_CANCELLED,
-                    UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW},
-                };
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .and_then(|e| e.raw_os_error())
-                    != Some(ERROR_CANCELLED as i32)
-                {
-                    let message: Vec<u16> = format!("Could not open veto.\n{error:#}\0")
-                        .encode_utf16()
-                        .collect();
-                    unsafe {
-                        MessageBoxW(
-                            std::ptr::null_mut(),
-                            message.as_ptr(),
-                            windows_sys::core::w!("veto"),
-                            MB_ICONERROR,
-                        )
-                    };
-                }
-                return Err(error);
-            }
-        };
-        ui::run(guard);
+        ui::run();
         return Ok(());
+    }
+    #[cfg(windows)]
+    if matches!(args.as_slice(), ["__service", _]) {
+        return veto::lifecycle::dispatch();
     }
     run_command(&args)
 }
 
 #[tokio::main]
 async fn run_command(args: &[&str]) -> Result<()> {
-    let store = || Store::open(&veto::data_dir()?);
+    #[cfg(windows)]
+    let rules = veto::lifecycle::rules;
+    #[cfg(not(windows))]
+    let rules = || veto::policy::Store::open(&veto::data_dir()?)?.read();
+    #[cfg(not(windows))]
+    let store = || veto::policy::Store::open(&veto::data_dir()?);
     match args {
         ["--version" | "-V"] => println!("veto {}", env!("CARGO_PKG_VERSION")),
         [] | ["--help" | "-h" | "help"] => println!("{HELP}"),
         #[cfg(windows)]
-        ["start"] => {
-            veto::lifecycle::start()?;
+        ["start"] | ["start", "--lock", _] => {
+            let minutes = args
+                .get(2)
+                .map(|v| v.parse::<u32>())
+                .transpose()?
+                .unwrap_or(0);
+            ensure!(
+                args.len() == 1 || minutes > 0,
+                "lock duration must be positive"
+            );
+            veto::lifecycle::start(minutes)?;
             println!("veto is running in the background");
         }
         #[cfg(windows)]
@@ -67,11 +58,11 @@ async fn run_command(args: &[&str]) -> Result<()> {
             veto::lifecycle::stop()?;
             println!("managed session stopped");
         }
-        #[cfg(windows)]
-        ["__guard", id] => veto::lifecycle::run_guard_host(id)?,
-        #[cfg(windows)]
-        ["__proxy", id] => veto::lifecycle::proxy_worker(id).await?,
+
         [cmd @ ("block" | "unblock"), name] => {
+            #[cfg(windows)]
+            let host = veto::lifecycle::update(name, *cmd == "block")?;
+            #[cfg(not(windows))]
             let host = store()?.update(name, *cmd == "block")?;
             println!(
                 "{} {host}",
@@ -83,7 +74,7 @@ async fn run_command(args: &[&str]) -> Result<()> {
             );
         }
         ["list"] => {
-            for rule in store()?.read()? {
+            for rule in rules()? {
                 println!("{rule}")
             }
         }
@@ -91,7 +82,7 @@ async fn run_command(args: &[&str]) -> Result<()> {
             let host = domain(name)?;
             let port = args.get(2).unwrap_or(&"443").parse::<u16>()?;
             ensure!(port > 0, "invalid port");
-            let rules = store()?.read()?;
+            let rules = rules()?;
             let rule = matched(&rules, &host);
             let (code, tag) = probe::via_proxy(veto::endpoint()?, Some((&host, port))).await?;
             match (rule, code, tag.as_str()) {
@@ -110,6 +101,9 @@ async fn run_command(args: &[&str]) -> Result<()> {
         ["status"] | ["status", _] => {
             use std::net::SocketAddr;
             let addr = veto::endpoint()?;
+            if let veto::lifecycle::State::Locked(minutes) = veto::lifecycle::state()? {
+                println!("Time lock: {minutes} minute(s) remaining");
+            }
             let targets = if let Some(target) = args.get(1) {
                 vec![target.parse::<SocketAddr>()?]
             } else {

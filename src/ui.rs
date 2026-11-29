@@ -1,8 +1,8 @@
 use gpui::{prelude::*, *};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
 use veto::{
     lifecycle::{self, State},
-    policy::{Store, site_domain},
+    policy::site_domain,
 };
 
 const INK: u32 = 0x171717;
@@ -52,7 +52,6 @@ impl DomainField {
     }
 }
 struct Panel {
-    guard: Arc<lifecycle::AuthorizedGuard>,
     input: DomainField,
     focus: FocusHandle,
     rules: BTreeSet<String>,
@@ -63,12 +62,7 @@ struct Panel {
 }
 impl Panel {
     fn load() -> Result<(BTreeSet<String>, State), String> {
-        let load = || -> anyhow::Result<_> {
-            Ok((
-                Store::open(&veto::data_dir()?)?.read()?,
-                lifecycle::state()?,
-            ))
-        };
+        let load = || -> anyhow::Result<_> { Ok((lifecycle::rules()?, lifecycle::state()?)) };
         load().map_err(|e| format!("{e:#}"))
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -88,9 +82,8 @@ impl Panel {
             }
         }
     }
-    fn new(guard: Arc<lifecycle::AuthorizedGuard>, cx: &mut Context<Self>) -> Self {
+    fn new(cx: &mut Context<Self>) -> Self {
         let mut panel = Self {
-            guard,
             input: DomainField::default(),
             focus: cx.focus_handle(),
             rules: BTreeSet::new(),
@@ -119,9 +112,7 @@ impl Panel {
         panel
     }
     fn update_rule(&mut self, name: &str, block: bool, cx: &mut Context<Self>) {
-        let result = veto::data_dir()
-            .and_then(|d| Store::open(&d))
-            .and_then(|s| s.update(name, block));
+        let result = lifecycle::update(name, block);
         self.error = result.as_ref().err().map(|e| format!("{e:#}"));
         if block && result.is_ok() {
             self.input = DomainField::default();
@@ -129,7 +120,7 @@ impl Panel {
         self.refresh(cx);
         cx.notify();
     }
-    fn toggle(&mut self, cx: &mut Context<Self>) {
+    fn toggle(&mut self, minutes: u32, cx: &mut Context<Self>) {
         if self.pending.is_some() {
             return;
         }
@@ -138,12 +129,10 @@ impl Panel {
         self.error = None;
         cx.notify();
         let (sender, mut messages) = tokio::sync::mpsc::unbounded_channel();
-        let guard = Arc::clone(&self.guard);
         std::thread::spawn(move || {
             let result = if start {
-                guard.start(|label| {
-                    let _ = sender.send(Ok(label));
-                })
+                let _ = sender.send(Ok("Starting service protection…"));
+                lifecycle::start(minutes)
             } else {
                 lifecycle::stop()
             };
@@ -374,6 +363,7 @@ impl Render for Panel {
         let (status, action) = match self.state {
             State::Running => ("Blocking", "Stop"),
             State::Stopped => ("Stopped", "Start"),
+            State::Locked(_) => ("Blocking", "Locked"),
             State::Incomplete => ("Recovery needed", "Restore settings"),
         };
         let focused = self.focus.is_focused(window);
@@ -472,14 +462,29 @@ impl Render for Panel {
                                             0x888888
                                         },
                                     )))
-                                    .child(status),
+                                    .child(match self.state {
+                                        State::Locked(mins) => format!("Locked · {mins} min"),
+                                        _ => status.to_string(),
+                                    }),
                             ),
                     )
                     .child(
-                        button("toggle", self.pending.unwrap_or(action), true)
-                            .when(self.pending.is_none(), |b| {
-                                b.on_click(cx.listener(|v, _, _, cx| v.toggle(cx)))
-                            }),
+                        div()
+                            .flex()
+                            .gap_2()
+                            .when(
+                                self.state == State::Stopped && self.pending.is_none(),
+                                |d| {
+                                    d.child(
+                                        button("lock", "Lock 1h", false)
+                                            .on_click(cx.listener(|v, _, _, cx| v.toggle(60, cx))),
+                                    )
+                                },
+                            )
+                            .child(button("toggle", self.pending.unwrap_or(action), true).when(
+                                self.pending.is_none() && !matches!(self.state, State::Locked(_)),
+                                |b| b.on_click(cx.listener(|v, _, _, cx| v.toggle(0, cx))),
+                            )),
                     ),
             )
             .child(
@@ -573,8 +578,7 @@ impl Render for Panel {
             )
     }
 }
-pub fn run(guard: lifecycle::AuthorizedGuard) {
-    let guard = Arc::new(guard);
+pub fn run() {
     Application::new().run(move |cx| {
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -594,7 +598,7 @@ pub fn run(guard: lifecycle::AuthorizedGuard) {
                 ..Default::default()
             },
             move |window, cx| {
-                let panel = cx.new(|cx| Panel::new(guard, cx));
+                let panel = cx.new(|cx| Panel::new(cx));
                 let current = panel.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
                     current

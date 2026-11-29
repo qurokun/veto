@@ -257,10 +257,13 @@ mod tests {
         }
         // Use non-loopback destinations, as the production
         // policy deliberately exempts loopback. No remote server is required.
-        let targets = [
-            SocketAddr::from(([192, 0, 2, 1], listeners[0].local_addr()?.port())),
-            crate::probe::ipv6_target(listeners[1].local_addr()?.port())?,
-        ];
+        let v4_port = listeners[0].local_addr()?.port();
+        let mut v6_target = crate::probe::ipv6_target(listeners[1].local_addr()?.port())?;
+        if matches!(v6_target, SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_some()) {
+            // Windows classifies this dual-stack connection at the IPv4 layer.
+            v6_target.set_port(v4_port);
+        }
+        let targets = [SocketAddr::from(([192, 0, 2, 1], v4_port)), v6_target];
         let observe = |target| {
             crate::probe::direct_connect(target, Duration::from_millis(250))
                 .err()

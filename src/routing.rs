@@ -157,12 +157,21 @@ fn change_route(
             return Ok(());
         }
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        writeln!(tmp, "veto-route {addr}")?;
         tmp.write_all(current.encode()?.as_bytes())?;
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(backup)?;
         write(&expected).context("setting proxy; use veto stop to restore")?;
     } else if backup.try_exists()? {
-        let saved = Settings::decode(&fs::read_to_string(&backup)?)?;
+        let record = fs::read_to_string(&backup)?;
+        let (expected, saved) = match record.strip_prefix("veto-route ") {
+            Some(record) => {
+                let (original_addr, settings) =
+                    record.split_once('\n').context("incomplete proxy backup")?;
+                (Settings::veto(original_addr), Settings::decode(settings)?)
+            }
+            None => (expected, Settings::decode(&record)?),
+        };
         // Do not overwrite another program's subsequent proxy change.
         if current != saved {
             ensure!(
@@ -223,7 +232,7 @@ mod tests {
         assert!(conflict.is_err());
         change_route(
             dir.path(),
-            addr,
+            "127.0.0.1:9999",
             false,
             || Ok(installed),
             |restored| {

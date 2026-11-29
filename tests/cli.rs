@@ -279,14 +279,14 @@ async fn status_detects_proxy_shutdown() {
 
 #[cfg(windows)]
 #[test]
-fn start_on_occupied_port_leaves_owner_running_and_stop_is_repeatable() {
+fn isolated_profile_cannot_start_or_stop_machine_protection() {
     let dir = TempDir::new().unwrap();
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = occupied.local_addr().unwrap().port();
     let result = cli(dir.path(), port, &["start"]);
     assert!(!result.status.success());
     assert!(
-        String::from_utf8_lossy(&result.stderr).contains("proxy"),
+        String::from_utf8_lossy(&result.stderr).contains("default profile"),
         "{result:?}"
     );
     assert!(!dir.path().join("background.session").exists());

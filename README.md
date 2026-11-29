@@ -4,32 +4,34 @@ Block websites on Windows by domain, including their subdomains. Manage the bloc
 
 ## Quick start
 
-With the Rust toolchain installed, run these commands from the repository root:
+If an older version is blocking sites, stop it first. With Rust installed, run these commands in PowerShell from the repository root. Approve the administrator prompt to install the Windows service.
 
 ```powershell
 cargo build --release --locked
-.\target\release\veto.exe
+.\install.ps1
+& "$env:ProgramFiles\Veto\veto.exe"
 ```
 
-Approve the Windows administrator prompt to open the app. Add a domain or paste a URL, then select **Start**. Adding `https://example.com/news` blocks all of `example.com`. Select **Show** to see the list and **Unblock** to remove an entry.
+Add a domain or paste a URL, then select **Start**. For example, `https://example.com/news` blocks the entire domain and its subdomains. Closing the window keeps blocking active. **Stop** restores your previous Windows proxy settings.
 
-Closing the window leaves blocking active. Select **Stop** to restore your previous Windows proxy settings.
+Choose **Lock 1h** to start a timed session. You can still add sites. Once the hour ends, you can unblock sites or stop Veto. Blocking continues until you stop it. A Windows administrator can stop the service directly.
 
 ## Command line
 
-From `target\release`, run:
+For a quick check, run this in PowerShell:
 
 ```powershell
-.\veto start
+Set-Location "$env:ProgramFiles\Veto"
 .\veto block example.com
-.\veto list
+.\veto start
 .\veto check www.example.com
-.\veto unblock example.com
-.\veto status
 .\veto stop
+.\veto unblock example.com
 ```
 
-`check` sends a real request through the proxy. A blocked site returns HTTP 403.
+`check` sends a request through the proxy and reports `BLOCKED` with HTTP 403 for a blocked site. Use `.\veto list` to see saved domains, `.\veto status` to verify protection, or `.\veto start --lock 30` to lock for 30 minutes.
+
+The service starts with Windows and reloads the saved session. To update, rebuild and rerun `install.ps1`.
 
 ## Network behavior
 
