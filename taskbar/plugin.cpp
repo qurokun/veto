@@ -18,6 +18,17 @@ namespace {
 constexpr int shield_size = 20;
 constexpr int timer_gap = 3;
 constexpr int side_padding = 4;
+constexpr wchar_t open_request[] = L"Veto.Taskbar.OpenPanel";
+const UINT open_panel_message = RegisterWindowMessageW(open_request);
+
+BOOL CALLBACK request_existing_badge(HWND window, LPARAM) {
+    if (!GetPropW(window, open_request)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    AllowSetForegroundWindow(pid);
+    PostMessageW(window, open_panel_message, 0, 0);
+    return FALSE;
+}
 // The glass artwork starts about 13% in from either side of its square tile.
 int shield_inset(int size) { return MulDiv(size, 13, 100); }
 
@@ -91,7 +102,8 @@ struct TimerFont {
 };
 
 class Badge final : public IPluginItem {
-    HANDLE popup = nullptr;
+    mutable HANDLE popup = nullptr;
+    mutable bool opened_on_launch = false;
     ULONG_PTR graphics_token = 0;
     IStream* art_stream = nullptr;
     std::unique_ptr<Gdiplus::Bitmap> shields;
@@ -104,6 +116,10 @@ class Badge final : public IPluginItem {
     static LRESULT CALLBACK on_host_event(HWND window, UINT msg, WPARAM wp, LPARAM lp,
                                           UINT_PTR id, DWORD_PTR data) {
         auto& badge = *reinterpret_cast<const Badge*>(data);
+        if (open_panel_message && msg == open_panel_message) {
+            badge.show_panel(window, false);
+            return 0;
+        }
         switch (msg) {
             case WM_MOUSEMOVE:
                 if (!badge.hovered) {
@@ -120,6 +136,7 @@ class Badge final : public IPluginItem {
                 InvalidateRect(window, nullptr, FALSE);
                 break;
             case WM_NCDESTROY:
+                RemovePropW(window, open_request);
                 if (badge.surface) DestroyWindow(badge.surface);
                 badge.surface = nullptr;
                 badge.host = nullptr;
@@ -147,6 +164,10 @@ class Badge final : public IPluginItem {
                 if (SetWindowSubclass(window, on_host_event, id, id)) {
                     host = window;
                     taskbar_child = child;
+                    SetPropW(window, open_request, reinterpret_cast<HANDLE>(1));
+                    if (!opened_on_launch && open_panel_message) {
+                        opened_on_launch = PostMessageW(window, open_panel_message, 0, 0) != FALSE;
+                    }
                 }
                 break;
             }
@@ -211,7 +232,10 @@ public:
         shields.reset();
         if (art_stream) art_stream->Release();
         if (surface) DestroyWindow(surface);
-        if (host) RemoveWindowSubclass(host, on_host_event, reinterpret_cast<UINT_PTR>(this));
+        if (host) {
+            RemovePropW(host, open_request);
+            RemoveWindowSubclass(host, on_host_event, reinterpret_cast<UINT_PTR>(this));
+        }
         if (popup) CloseHandle(popup);
     }
     const wchar_t* GetItemName() const override { return L"Veto"; }
@@ -308,7 +332,22 @@ public:
             if (type == MT_DBCLICKED) return 1;
             if (type != MT_LCLICKED) return 0;
         }
-        if (popup && WaitForSingleObject(popup, 0) == WAIT_TIMEOUT) return 1;
+        return show_panel(badge, type == MT_LCLICKED);
+    }
+private:
+    int show_panel(HWND badge, bool toggle) const {
+        if (popup && WaitForSingleObject(popup, 0) == WAIT_TIMEOUT) {
+            HWND window = nullptr;
+            while ((window = FindWindowExW(nullptr, window, L"Zed::Window", nullptr))) {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(window, &pid);
+                if (pid != GetProcessId(popup) || !IsWindowVisible(window)) continue;
+                if (toggle) PostMessageW(window, WM_CLOSE, 0, 0);
+                else SetForegroundWindow(window);
+                break;
+            }
+            return 1;
+        }
         if (popup) { CloseHandle(popup); popup = nullptr; }
 
         RECT rect{};
@@ -317,8 +356,8 @@ public:
             !GetMonitorInfoW(MonitorFromWindow(badge, MONITOR_DEFAULTTONEAREST), &monitor)) return 0;
         const RECT& work = monitor.rcWork;
         auto scale = [dpi = GetDpiForWindow(badge)](int n) { return MulDiv(n, dpi ? dpi : 96, 96); };
-        const long width = std::min<long>(scale(460), work.right - work.left);
-        const long height = std::min<long>(scale(500), work.bottom - work.top);
+        const long width = std::min<long>(scale(432), work.right - work.left);
+        const long height = std::min<long>(scale(468), work.bottom - work.top);
         const long x = std::clamp(rect.left + (rect.right - rect.left - width)/2,
                                   work.left, work.right - width);
         const long y = std::clamp(std::min(rect.top, work.bottom) - scale(8) - height,
@@ -345,6 +384,12 @@ class Plugin final : public ITMPlugin {
 
 public:
     void OnInitialize(ITrafficMonitor*) override {
+        // The host loads plugins even on a second launch, before its instance check.
+        for (const auto tray_class : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
+            HWND tray = nullptr;
+            while ((tray = FindWindowExW(nullptr, tray, tray_class, nullptr)))
+                EnumChildWindows(tray, request_existing_badge, 0);
+        }
         badge.init_graphics();
         // The host measures its initial window before its first polling tick.
         DataRequired();

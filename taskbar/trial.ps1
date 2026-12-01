@@ -32,6 +32,8 @@ portable_mode=1
 Set-Content -LiteralPath (Join-Path $app 'config.ini') -Encoding ascii -Value @'
 [general]
 check_update_when_start=0
+[other]
+no_multistart_warning=1
 [config]
 show_notify_icon=0
 hide_main_window=1

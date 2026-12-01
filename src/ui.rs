@@ -4,6 +4,7 @@ use std::{
     cell::Cell,
     collections::BTreeSet,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use veto::{
@@ -13,17 +14,18 @@ use veto::{
 
 #[derive(Clone, Copy)]
 struct Palette {
+    light: bool,
     ink: u32,
     muted: u32,
     line: u32,
     control: u32,
     card: u32,
     backdrop_tint: u32,
-    hover: u32,
+
     inverse: u32,
-    primary_hover: u32,
+    primary_glass: GlassFinish,
+    secondary_glass: GlassFinish,
     selection: u32,
-    mask: [u32; 4],
 }
 
 impl Palette {
@@ -33,31 +35,49 @@ impl Palette {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         ) {
             Self {
+                light: false,
                 ink: 0xf2f2f2,
                 muted: 0xbdbdbd,
                 line: 0x515151,
                 control: 0x373737,
                 card: 0x303030,
-                backdrop_tint: 0x1b202c85,
-                hover: 0x464646,
+                backdrop_tint: 0x131519c2,
+
                 inverse: 0x181818,
-                primary_hover: 0xd7d7d7,
+                primary_glass: GlassFinish {
+                    top: 0xf0f5fbd4,
+                    bottom: 0xe1e8f0c9,
+                    edge: 0xffffff22,
+                },
+                secondary_glass: GlassFinish {
+                    top: 0xf3f8ff1e,
+                    bottom: 0xebf3fc12,
+                    edge: 0xf3f8ff27,
+                },
                 selection: 0x595959,
-                mask: [0x525252, 0x595959, 0x606060, 0x676767],
             }
         } else {
             Self {
+                light: true,
                 ink: 0x171717,
                 muted: 0x606060,
                 line: 0xd6d6d6,
                 control: 0xffffff,
                 card: 0xf7f7f7,
-                backdrop_tint: 0xf3f6fa44,
-                hover: 0xeeeeee,
+                backdrop_tint: 0xf8f9fbd2,
+
                 inverse: 0xffffff,
-                primary_hover: 0x383838,
+                primary_glass: GlassFinish {
+                    top: 0x24303cd6,
+                    bottom: 0x212c37db,
+                    edge: 0xffffff14,
+                },
+                secondary_glass: GlassFinish {
+                    top: 0xffffff50,
+                    bottom: 0xffffff39,
+                    edge: 0xffffff20,
+                },
                 selection: 0xd4d4d4,
-                mask: [0xc2c2c2, 0xcacaca, 0xd2d2d2, 0xdadada],
             }
         }
     }
@@ -178,21 +198,125 @@ impl LockDuration {
         }
     }
 }
+const START_DELAY: Duration = Duration::from_secs(3);
+
+struct Countdown {
+    started: Instant,
+    _task: Task<()>,
+}
+
+impl Countdown {
+    fn seconds_left(&self) -> u64 {
+        START_DELAY
+            .as_secs()
+            .saturating_sub(self.started.elapsed().as_secs())
+            .max(1)
+    }
+
+    fn outline(&self, window: &Window, motion: bool, ink: u32) -> impl IntoElement + use<> {
+        let elapsed = self.started.elapsed();
+        let progress = if motion {
+            if elapsed < START_DELAY {
+                window.request_animation_frame();
+            }
+            elapsed.as_secs_f32() / START_DELAY.as_secs_f32()
+        } else {
+            elapsed.as_secs() as f32 / START_DELAY.as_secs_f32()
+        };
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                use std::f32::consts::PI;
+                let center = bounds.center();
+                let radius = bounds.size.height / 2. - px(1.5);
+                let straight = bounds.size.width - bounds.size.height;
+                if radius <= px(0.) || straight <= px(0.) {
+                    return;
+                }
+                let arc = radius * PI;
+                let mut left = (straight + arc) * (2. * progress.clamp(0., 1.));
+                let mut path = PathBuilder::stroke(px(1.6));
+                path.move_to(center + point(px(0.), -radius));
+                for (part, length) in [straight / 2., arc, straight, arc, straight / 2.]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if left <= px(0.) {
+                        break;
+                    }
+                    let distance = left.min(length);
+                    let end = match part {
+                        0 => point(distance, -radius),
+                        2 => point(straight / 2. - distance, radius),
+                        4 => point(distance - straight / 2., -radius),
+                        _ => {
+                            let side = if part == 1 { 1. } else { -1. };
+                            let angle = PI * (distance / length);
+                            point(
+                                (straight / 2. + radius * angle.sin()) * side,
+                                -radius * angle.cos() * side,
+                            )
+                        }
+                    };
+                    if part == 1 || part == 3 {
+                        path.arc_to(point(radius, radius), px(0.), false, true, center + end);
+                    } else {
+                        path.line_to(center + end);
+                    }
+                    left -= distance;
+                }
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, rgba((ink << 8) | 0xd0));
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SessionOperation {
+    Start,
+    Lock,
+    Stop,
+    Restore,
+}
+
+impl SessionOperation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Start => "Starting…",
+            Self::Lock => "Locking…",
+            Self::Stop => "Stopping…",
+            Self::Restore => "Restoring…",
+        }
+    }
+}
+
 struct Panel {
-    glass: Option<std::sync::Arc<RenderImage>>,
+    shields: Arc<Image>,
+    glass: Option<Rc<glass::Backdrop>>,
     has_backdrop: bool,
     list_scroll: ScrollHandle,
     thumb_grab: Rc<Cell<Option<Pixels>>>,
     popup_slide: Option<PopupSlide>,
+    window_height_reduction: Option<Pixels>,
     input: DomainField,
     focus: FocusHandle,
+    caret_visible: bool,
+    caret_blink: Option<Task<()>>,
     duration: LockDuration,
+    motion: bool,
+    duration_reveal: Transition,
+    editing_duration: bool,
     picker: Option<Unit>,
     picker_focus: FocusHandle,
     rules: BTreeSet<String>,
     show_sites: bool,
     state: State,
-    pending: Option<&'static str>,
+    countdown: Option<Countdown>,
+    pending: Option<SessionOperation>,
     error: Option<String>,
 }
 impl Panel {
@@ -204,6 +328,10 @@ impl Panel {
         match Self::load() {
             Ok((rules, state)) => {
                 if rules != self.rules || state != self.state {
+                    if state != self.state {
+                        self.countdown = None;
+                    }
+                    self.show_sites &= !rules.is_empty();
                     self.rules = rules;
                     self.state = state;
                     cx.notify();
@@ -219,19 +347,30 @@ impl Panel {
     }
     fn new(cx: &mut Context<Self>) -> Self {
         let mut panel = Self {
+            shields: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../taskbar/shields.png").to_vec(),
+            )),
             glass: None,
             has_backdrop: false,
             list_scroll: ScrollHandle::new(),
             thumb_grab: Rc::default(),
             popup_slide: None,
+            window_height_reduction: None,
             input: DomainField::default(),
             focus: cx.focus_handle(),
+            caret_visible: false,
+            caret_blink: None,
             duration: LockDuration::default(),
+            motion: animations_enabled(),
+            duration_reveal: Transition::new(0.),
+            editing_duration: false,
             picker: None,
             picker_focus: cx.focus_handle(),
             rules: BTreeSet::new(),
             show_sites: false,
             state: State::Stopped,
+            countdown: None,
             pending: None,
             error: None,
         };
@@ -270,46 +409,99 @@ impl Panel {
         if !self.can_change_session() {
             return;
         }
+        if self.countdown.is_some() {
+            if start {
+                self.countdown = None;
+                cx.notify();
+            }
+            return;
+        }
         let minutes = self.duration.total();
+        self.editing_duration = false;
         self.picker = None;
-        self.pending = Some(if start { "Starting…" } else { "Stopping…" });
         self.error = None;
+        if start {
+            let started = Instant::now();
+            let task = cx.spawn(async move |view, cx| {
+                for tick in 1..=START_DELAY.as_secs() {
+                    let remaining = Duration::from_secs(tick).saturating_sub(started.elapsed());
+                    cx.background_executor().timer(remaining).await;
+                    if view
+                        .update(cx, |view, cx| {
+                            if tick == START_DELAY.as_secs() && view.countdown.take().is_some() {
+                                view.run_session(true, minutes, cx);
+                            }
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            self.countdown = Some(Countdown {
+                started,
+                _task: task,
+            });
+            cx.notify();
+        } else {
+            self.run_session(false, minutes, cx);
+        }
+    }
+    fn run_session(&mut self, start: bool, minutes: u32, cx: &mut Context<Self>) {
+        self.pending = Some(match (start, self.state) {
+            (true, State::Running) => SessionOperation::Lock,
+            (true, _) => SessionOperation::Start,
+            (false, State::Incomplete) => SessionOperation::Restore,
+            (false, _) => SessionOperation::Stop,
+        });
         cx.notify();
-        let (sender, mut messages) = tokio::sync::mpsc::unbounded_channel();
-        std::thread::spawn(move || {
-            let result = if start {
-                let _ = sender.send(Ok("Starting service protection…"));
+        let operation = cx.background_executor().spawn(async move {
+            if start {
                 lifecycle::start(minutes)
             } else {
                 lifecycle::stop()
-            };
-            if let Err(error) = result {
-                let _ = sender.send(Err(format!("{error:#}")));
             }
         });
         cx.spawn(async move |view, cx| {
-            let mut error = None;
-            while let Some(message) = messages.recv().await {
-                match message {
-                    Ok(label) => {
-                        let _ = view.update(cx, |view, cx| {
-                            view.pending = Some(label);
-                            cx.notify();
-                        });
-                    }
-                    Err(message) => error = Some(message),
-                }
-            }
+            let result = operation.await;
             let _ = view.update(cx, |view, cx| {
                 view.pending = None;
-                view.error = error;
+                view.error = result.err().map(|error| format!("{error:#}"));
                 view.refresh(cx);
                 cx.notify();
             });
         })
         .detach();
     }
-    fn edit(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn reset_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.caret_blink = None;
+        self.caret_visible = self.focus.is_focused(window) && window.is_window_active();
+        if self.caret_visible {
+            let millis =
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() };
+            if millis != 0 && millis != u32::MAX {
+                self.caret_blink = Some(cx.spawn(async move |view, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(millis.into()))
+                            .await;
+                        if view
+                            .update(cx, |view, cx| {
+                                view.caret_visible = !view.caret_visible;
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }));
+            }
+        }
+        cx.notify();
+    }
+    fn edit(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         let ctrl = key.modifiers.control;
         let shift = key.modifiers.shift;
@@ -372,7 +564,7 @@ impl Panel {
             _ => return,
         }
         cx.stop_propagation();
-        cx.notify();
+        self.reset_caret(window, cx);
     }
 }
 impl EntityInputHandler for Panel {
@@ -412,7 +604,7 @@ impl EntityInputHandler for Panel {
         &mut self,
         range: Option<std::ops::Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(r) = range.or(self.input.marked.take()) {
@@ -422,7 +614,7 @@ impl EntityInputHandler for Panel {
         if !self.input.replace(text) {
             self.error = Some("Enter an ASCII domain name or paste a URL.".into());
         }
-        cx.notify();
+        self.reset_caret(window, cx);
     }
     fn replace_and_mark_text_in_range(
         &mut self,
@@ -463,33 +655,217 @@ impl EntityInputHandler for Panel {
         None
     }
 }
+#[derive(Clone, Copy)]
+struct GlassFinish {
+    top: u32,
+    bottom: u32,
+    edge: u32,
+}
+
+impl GlassFinish {
+    fn surface(self, opacity_boost: u8) -> Background {
+        let tint = |value: u32| {
+            rgba((value & 0xffffff00) | u32::from((value as u8).saturating_add(opacity_boost)))
+        };
+        linear_gradient(
+            158.,
+            linear_color_stop(tint(self.top), 0.),
+            linear_color_stop(tint(self.bottom), 1.),
+        )
+    }
+}
+
+const SESSION_CONTROL_HEIGHT: f32 = 30.;
+const WINDOW_MIN_HEIGHT: f32 = 300.;
+
+fn session_row_height(window: &Window) -> Pixels {
+    // py_1 on both sides of the controls, plus one gap_3 between rows.
+    px(SESSION_CONTROL_HEIGHT) + window.rem_size() * 1.25
+}
+
+fn animations_enabled() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut enabled = 0i32;
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0) };
+    enabled != 0
+}
+
+#[derive(Clone, Copy)]
+struct Transition {
+    from: f32,
+    to: f32,
+    started: Instant,
+}
+
+impl Transition {
+    fn new(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            started: Instant::now(),
+        }
+    }
+    fn value(&self) -> f32 {
+        let t = (self.started.elapsed().as_secs_f32() / 0.16).min(1.);
+        self.from + (self.to - self.from) * t * t * (3. - 2. * t)
+    }
+    fn retarget(&mut self, to: f32, motion: bool) {
+        if self.to != to {
+            self.from = if motion { self.value() } else { to };
+            self.to = to;
+            self.started = Instant::now();
+        }
+    }
+    fn frame(&self, window: &Window) -> f32 {
+        if self.from != self.to && self.started.elapsed() < Duration::from_millis(160) {
+            window.request_animation_frame();
+        }
+        self.value()
+    }
+}
+struct AnimatedCaption {
+    text: SharedString,
+    previous: Option<SharedString>,
+    changed: Instant,
+}
+
+fn animated_text(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    motion: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let label = label.into();
+    let caption = window.use_keyed_state((id, 0usize), cx, |_, _| AnimatedCaption {
+        text: label.clone(),
+        previous: None,
+        changed: Instant::now(),
+    });
+    if caption.read(cx).text != label {
+        caption.update(cx, |c, _| {
+            c.previous = motion.then(|| c.text.clone());
+            c.text = label.clone();
+            c.changed = Instant::now();
+        });
+    }
+    let caption = caption.read(cx);
+    let progress = (caption.changed.elapsed().as_secs_f32() / 0.16).min(1.);
+    let outgoing = caption
+        .previous
+        .as_ref()
+        .filter(|_| motion && progress < 1.);
+    let blend = if outgoing.is_some() {
+        window.request_animation_frame();
+        progress * progress * (3. - 2. * progress)
+    } else {
+        1.
+    };
+    let outgoing = outgoing.cloned();
+    div()
+        .relative()
+        .overflow_hidden()
+        .when_some(outgoing, |wrap, text| {
+            wrap.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(-4. * blend))
+                    .whitespace_nowrap()
+                    .opacity(1. - blend)
+                    .child(text),
+            )
+        })
+        .child(
+            div()
+                .relative()
+                .top(px(4. * (1. - blend)))
+                .opacity(blend)
+                .child(label),
+        )
+}
 fn button(
     p: Palette,
-    id: impl Into<ElementId>,
+    id: &'static str,
     label: &'static str,
+    countdown: Option<&Countdown>,
     primary: bool,
+    window: &mut Window,
+    cx: &mut Context<Panel>,
+    motion: bool,
 ) -> Stateful<Div> {
+    let glass = if primary {
+        p.primary_glass
+    } else {
+        p.secondary_glass
+    };
+    let state = window.use_keyed_state(id, cx, |_, _| Transition::new(0.));
+    let strength = state.read(cx).frame(window);
+    let change = move |value: f32, cx: &mut App| {
+        state.update(cx, |t, cx| {
+            t.retarget(value, motion);
+            cx.notify();
+        })
+    };
     div()
         .id(id)
         .px_4()
-        .py(px(6.))
+        .h(px(SESSION_CONTROL_HEIGHT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .relative()
         .rounded_full()
         .border_1()
         .cursor_pointer()
         .text_sm()
-        .bg(rgba(if primary {
-            (p.ink << 8) | 0xff
-        } else {
-            (p.control << 8) | 0x90
-        }))
+        .font_weight(FontWeight::MEDIUM)
+        .bg(glass.surface(0))
+        .border_color(rgba(glass.edge))
         .text_color(rgb(if primary { p.inverse } else { p.ink }))
-        .border_color(rgba(if primary {
-            (p.ink << 8) | 0xff
-        } else {
-            (p.line << 8) | 0x50
-        }))
-        .hover(move |e| e.bg(rgb(if primary { p.primary_hover } else { p.card })))
-        .child(label)
+        .on_hover({
+            let change = change.clone();
+            move |over, _, cx| change(if *over { 0.55 } else { 0. }, cx)
+        })
+        .on_mouse_down(MouseButton::Left, {
+            let change = change.clone();
+            move |_, _, cx| change(1., cx)
+        })
+        .on_mouse_up(MouseButton::Left, {
+            let change = change.clone();
+            move |_, _, cx| change(0.55, cx)
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, _, cx| change(0., cx))
+        .when(strength > 0.001, |b| {
+            b.child(div().absolute().inset_0().rounded_full().bg(rgba(
+                (if p.light && !primary {
+                    0x19334b00
+                } else {
+                    0xffffff00
+                }) | (strength * 56.) as u32,
+            )))
+        })
+        .when_some(countdown, |b, count| {
+            b.child(count.outline(window, motion, if primary { p.inverse } else { p.ink }))
+                .tooltip(|_, cx| cx.new(|_| VisibilityHint("Cancel countdown")).into())
+        })
+        .child(match countdown {
+            Some(count) => div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(animated_text(
+                    "countdown-seconds",
+                    format!("{}s", count.seconds_left()),
+                    motion,
+                    window,
+                    cx,
+                ))
+                .child(div().text_base().font_weight(FontWeight::NORMAL).child("×")),
+            None => animated_text(id, label, motion, window, cx),
+        })
 }
 
 struct VisibilityHint(&'static str);
@@ -535,33 +911,31 @@ fn visibility_icon(p: Palette, hide: bool) -> impl IntoElement {
     .size(px(20.))
 }
 
-fn site_mask(p: Palette) -> impl IntoElement {
-    // An opaque, fixed-size pattern reveals neither the hostname nor its length.
-    const TILES: [&[u8]; 3] = [
-        b"1232101232210123",
-        b"2123210321232121",
-        b"3210123212101232",
-    ];
-    let tile = px(5.);
+fn step_chevron(up: bool, color: u32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |bounds, _, window, _| {
-            for (y, row) in TILES.iter().enumerate() {
-                for (x, shade) in row.iter().enumerate() {
-                    let origin = bounds.origin + point(tile * x as f32, tile * y as f32);
-                    window.paint_quad(fill(
-                        Bounds::new(origin, size(tile, tile)),
-                        rgb(p.mask[(shade - b'0') as usize]),
-                    ));
-                }
+        move |b, _, window, _| {
+            let (end, tip) = if up { (4.5, 1.5) } else { (1.5, 4.5) };
+            let mut line = PathBuilder::stroke(px(1.2));
+            line.move_to(b.origin + point(px(1.), px(end)));
+            line.line_to(b.origin + point(px(4.), px(tip)));
+            line.line_to(b.origin + point(px(7.), px(end)));
+            if let Ok(path) = line.build() {
+                window.paint_path(path, rgb(color));
             }
         },
     )
-    .w(tile * TILES[0].len() as f32)
-    .h(tile * TILES.len() as f32)
+    .w(px(8.))
+    .h(px(6.))
 }
 impl Panel {
-    fn duration_control(&self, p: Palette, unit: Unit, cx: &Context<Self>) -> Div {
+    fn duration_control(
+        &self,
+        p: Palette,
+        unit: Unit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let value = self.duration.value(unit);
         let label = unit.label();
         let open = self.picker == Some(unit) && self.pending.is_none();
@@ -569,10 +943,8 @@ impl Panel {
             .relative()
             .flex()
             .items_center()
-            .border_1()
-            .border_color(rgb(p.line))
-            .rounded_md()
-            .bg(rgba((p.control << 8) | 0x90))
+            .rounded(px(7.))
+            .when(open, |d| d.bg(p.secondary_glass.surface(14)))
             .child(
                 div()
                     .id(("duration-value", unit as usize))
@@ -580,7 +952,13 @@ impl Panel {
                     .px_2()
                     .py(px(3.))
                     .text_sm()
-                    .child(format!("{value:02} {label}"))
+                    .child(animated_text(
+                        label,
+                        format!("{value:02} {label}"),
+                        self.motion,
+                        window,
+                        cx,
+                    ))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, _, window, cx| {
@@ -596,23 +974,21 @@ impl Panel {
                 div()
                     .flex()
                     .flex_col()
-                    .border_l_1()
-                    .border_color(rgb(p.line))
-                    .children([(true, "▴"), (false, "▾")].into_iter().map(|(up, arrow)| {
+                    .children([true, false].into_iter().map(|up| {
                         let enabled = !up || self.duration.hours < Unit::Hours.max();
                         div()
                             .id((label, usize::from(up)))
                             .w(px(22.))
-                            .h(px(16.))
+                            .h(px(15.))
                             .flex()
                             .justify_center()
                             .items_center()
                             .text_xs()
-                            .child(arrow)
+                            .child(step_chevron(up, if enabled { p.ink } else { p.muted }))
                             .when(!enabled, |b| b.text_color(rgb(p.muted)))
                             .when(enabled, |b| {
                                 b.cursor_pointer()
-                                    .hover(move |b| b.bg(rgb(p.hover)))
+                                    .hover(move |b| b.bg(p.secondary_glass.surface(16)))
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.duration.step(unit, up);
                                         cx.notify();
@@ -680,8 +1056,8 @@ impl Panel {
                                 .text_sm()
                                 .when_else(
                                     selected,
-                                    |b| b.bg(rgb(p.ink)).text_color(rgb(p.inverse)),
-                                    |b| b.hover(move |b| b.bg(rgb(p.hover))),
+                                    |b| b.bg(p.primary_glass.surface(0)).text_color(rgb(p.inverse)),
+                                    |b| b.hover(move |b| b.bg(p.secondary_glass.surface(16))),
                                 )
                                 .child(format!("{value:02}"))
                                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -693,14 +1069,19 @@ impl Panel {
                 ),
             )
     }
-    fn domain_input(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+    fn domain_input(&self, window: &Window, focused: bool, cx: &Context<Self>) -> Stateful<Div> {
         let p = Palette::for_window(window.appearance());
         let field = &self.input;
         let focus = &self.focus;
-        let focused = focus.is_focused(window);
         let r = field.range();
         let t = &field.text;
-        let caret = || div().w(px(1.)).h(px(17.)).bg(rgb(p.ink));
+        let caret = || {
+            div()
+                .w(px(1.))
+                .h(px(17.))
+                .flex_none()
+                .when(self.caret_visible, |d| d.bg(rgb(p.ink)))
+        };
         let owner = cx.entity();
         let field_focus = focus.clone();
         let click_focus = focus.clone();
@@ -714,24 +1095,21 @@ impl Panel {
             .flex_1()
             .min_w(px(0.))
             .overflow_hidden()
-            .h(px(34.))
+            .h(px(32.))
             .px_3()
-            .bg(rgba((p.control << 8) | if focused { 0xc8 } else { 0x86 }))
-            .border_1()
-            .border_color(rgba(if focused {
-                (p.ink << 8) | 0xb0
-            } else {
-                (p.line << 8) | 0x50
-            }))
-            .rounded_full()
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |_, _, w, cx| {
+                cx.listener(move |view, _, w, cx| {
                     click_focus.focus(w);
-                    cx.notify();
+                    view.reset_caret(w, cx);
                 }),
             )
+            .on_mouse_down_out(cx.listener(|view, _, window, _| {
+                if view.focus.is_focused(window) {
+                    window.blur();
+                }
+            }))
             .on_key_down(cx.listener(Self::edit))
             .child(
                 canvas(
@@ -849,7 +1227,45 @@ impl Render for Panel {
             State::Locked(_) => ("Blocking", "Locked"),
             State::Incomplete => ("Recovery needed", "Restore settings"),
         };
-        let input = self.domain_input(window, cx);
+        let status_text: String = if self.countdown.is_some() {
+            if self.state == State::Running {
+                "Waiting to lock".into()
+            } else {
+                "Preparing to block".into()
+            }
+        } else if let Some(op) = self.pending {
+            op.label().into()
+        } else {
+            match self.state {
+                State::Locked(mins) => format!("Locked · {mins} min left"),
+                _ => status.to_string(),
+            }
+        };
+        let blocking = matches!(self.state, State::Running | State::Locked(_));
+        let locked = matches!(self.state, State::Locked(_));
+        let expanded = (self.show_sites && !self.rules.is_empty()) || self.error.is_some();
+        if let Some(slide) = &mut self.popup_slide {
+            slide.resize_to_content(expanded, locked, window, cx);
+        } else if !window.is_maximized()
+            && !window.is_fullscreen()
+            && locked != self.window_height_reduction.is_some()
+        {
+            let mut size = window.viewport_size();
+            let adjustment = if locked {
+                let reduction = session_row_height(window)
+                    .min((size.height - px(WINDOW_MIN_HEIGHT)).max(px(0.)));
+                self.window_height_reduction = Some(reduction);
+                -reduction
+            } else {
+                self.window_height_reduction.take().unwrap_or_default()
+            };
+            if adjustment != px(0.) {
+                size.height += adjustment;
+                window.resize(size);
+            }
+        }
+        let input_focused = self.focus.is_focused(window) && window.is_window_active();
+        let input = self.domain_input(window, input_focused, cx);
         div()
             .size_full()
             .flex()
@@ -866,11 +1282,12 @@ impl Render for Panel {
             .when_some(self.glass.clone(), |panel, lens| {
                 panel
                     .child(
-                        img(lens)
+                        img(lens.face.clone())
                             .absolute()
-                            .top_0()
+                            .bottom_0()
                             .left_0()
-                            .size_full()
+                            .w_full()
+                            .h(px(lens.height as f32 / window.scale_factor()))
                             .object_fit(ObjectFit::Fill),
                     )
                     .child(
@@ -887,87 +1304,209 @@ impl Render for Panel {
                     )
             })
             .child(
-                div().flex().items_center().justify_between().child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .w_full()
-                        .justify_between()
-                        .child(div().text_3xl().font_weight(FontWeight::BOLD).child("veto"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .bg(rgba((p.card << 8) | 0x78))
-                                .rounded_full()
-                                .px_3()
-                                .py(px(3.))
-                                .text_xs()
-                                .text_color(rgb(p.muted))
-                                .child(div().size_2().rounded_full().bg(rgb(
-                                    if matches!(self.state, State::Running | State::Locked(_)) {
-                                        p.ink
-                                    } else {
-                                        0x888888
-                                    },
-                                )))
-                                .child(match self.state {
-                                    State::Locked(mins) => format!("Locked · {mins} min"),
-                                    _ => status.to_string(),
-                                }),
-                        ),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child({
+                                // The taskbar sprite has two square tiles: stopped, then blocking.
+                                let tile = px(30.);
+                                div()
+                                    .relative()
+                                    .size(tile)
+                                    .flex_none()
+                                    .overflow_hidden()
+                                    .child(
+                                        img(self.shields.clone())
+                                            .absolute()
+                                            .top_0()
+                                            .left(if blocking { -tile } else { px(0.) })
+                                            .w(tile * 2.)
+                                            .h(tile),
+                                    )
+                            })
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("veto"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_xs()
+                            .text_color(rgb(if blocking { p.ink } else { p.muted }))
+                            .child(div().size(px(6.)).flex_none().rounded_full().when_else(
+                                blocking,
+                                |dot| dot.bg(rgb(if p.light { 0x24845f } else { 0x79cba2 })),
+                                |dot| dot.border_1().border_color(rgb(p.muted)),
+                            ))
+                            .child(animated_text(
+                                "session-status",
+                                status_text,
+                                self.motion,
+                                window,
+                                cx,
+                            )),
+                    ),
             )
-            .when(!matches!(self.state, State::Locked(_)), |panel| {
+            .when(!locked, |panel| {
                 panel.child(
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
                         .gap_2()
-                        .py(px(9.))
+                        .py_1()
+                        .flex_wrap()
                         .when(
                             matches!(self.state, State::Stopped | State::Running),
                             |row| {
-                                row.child(
-                                    div()
-                                        .flex()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .items_center()
-                                        .gap_2()
-                                        .flex_wrap()
-                                        .child(div().text_sm().child("Time lock"))
-                                        .child(self.duration_control(p, Unit::Hours, cx))
-                                        .child(self.duration_control(p, Unit::Minutes, cx)),
-                                )
-                            },
-                        )
-                        .when(
-                            self.state == State::Running
-                                && self.duration.total() > 0
-                                && self.pending.is_none(),
-                            |row| {
-                                row.child(button(p, "lock-running", "Lock", false).on_click(
-                                    cx.listener(|v, _, _, cx| v.change_session(true, cx)),
-                                ))
+                                let total = self.duration.total();
+                                let caption = match (total / 60, total % 60) {
+                                    (0, 0) => "No time limit".into(),
+                                    (0, m) => format!("{m} min"),
+                                    (h, 0) => format!("{h} h"),
+                                    (h, m) => format!("{h} h {m} min"),
+                                };
+                                let edit = self.editing_duration;
+                                self.duration_reveal
+                                    .retarget(if edit { 1. } else { 0. }, self.motion);
+                                let reveal = self.duration_reveal.frame(window);
+                                let selector = div()
+                                    .w(px(116. + 60. * reveal))
+                                    .h(px(SESSION_CONTROL_HEIGHT))
+                                    .justify_between()
+                                    .when(reveal > 0. && reveal < 1., |d| d.overflow_hidden())
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .rounded_full()
+                                    .bg(p.secondary_glass.surface(12))
+                                    .when_some(self.glass.clone(), |chip, lens| {
+                                        chip.child(
+                                            canvas(
+                                                |_, _, _| (),
+                                                move |bounds, _, window, _| {
+                                                    lens.paint_control(bounds, window)
+                                                },
+                                            )
+                                            .absolute()
+                                            .inset_0(),
+                                        )
+                                    })
+                                    .when(edit, |chip| {
+                                        chip.pl_2()
+                                            .child(self.duration_control(
+                                                p,
+                                                Unit::Hours,
+                                                window,
+                                                cx,
+                                            ))
+                                            .child(self.duration_control(
+                                                p,
+                                                Unit::Minutes,
+                                                window,
+                                                cx,
+                                            ))
+                                    })
+                                    .child(
+                                        div()
+                                            .id("duration-disclosure")
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .px_3()
+                                            .h(px(SESSION_CONTROL_HEIGHT))
+                                            .flex_1()
+                                            .justify_between()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .text_sm()
+                                            .when(!edit, |button| {
+                                                button.child(animated_text(
+                                                    "duration-caption",
+                                                    caption,
+                                                    self.motion,
+                                                    window,
+                                                    cx,
+                                                ))
+                                            })
+                                            .child(step_chevron(edit, p.ink))
+                                            .when(
+                                                self.countdown.is_none() && self.pending.is_none(),
+                                                |button| {
+                                                    button.on_click(cx.listener(
+                                                        |view, _, _, cx| {
+                                                            view.editing_duration =
+                                                                !view.editing_duration;
+                                                            view.picker = None;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                },
+                                            ),
+                                    );
+                                row.child(selector)
                             },
                         )
                         .child(
-                            button(p, "toggle", self.pending.unwrap_or(action), true).when_else(
-                                self.can_change_session(),
+                            button(
+                                p,
+                                "toggle",
+                                self.pending
+                                    .filter(|op| *op != SessionOperation::Lock)
+                                    .map_or(action, SessionOperation::label),
+                                self.countdown
+                                    .as_ref()
+                                    .filter(|_| self.state == State::Stopped),
+                                true,
+                                window,
+                                cx,
+                                self.motion,
+                            )
+                            .px_2()
+                            .when(self.state != State::Incomplete, |b| b.px(px(4.)).w(px(66.)))
+                            .when(
+                                self.can_change_session()
+                                    && (self.countdown.is_none() || self.state == State::Stopped),
                                 |b| {
                                     b.on_click(cx.listener(|v, _, _, cx| {
                                         v.change_session(v.state == State::Stopped, cx)
                                     }))
                                 },
-                                |b| {
-                                    b.cursor(CursorStyle::Arrow)
-                                        .opacity(0.4)
-                                        .hover(move |b| b.bg(rgb(p.ink)))
-                                },
                             ),
+                        )
+                        .when(
+                            self.state == State::Running && self.duration.total() > 0,
+                            |row| {
+                                row.child(
+                                    button(
+                                        p,
+                                        "lock-running",
+                                        self.pending
+                                            .filter(|op| *op == SessionOperation::Lock)
+                                            .map_or("Lock", SessionOperation::label),
+                                        self.countdown.as_ref(),
+                                        false,
+                                        window,
+                                        cx,
+                                        self.motion,
+                                    )
+                                    .px(px(4.))
+                                    .w(px(66.))
+                                    .on_click(
+                                        cx.listener(|v, _, _, cx| v.change_session(true, cx)),
+                                    ),
+                                )
+                            },
                         ),
                 )
             })
@@ -977,12 +1516,15 @@ impl Render for Panel {
                     .items_center()
                     .justify_between()
                     .pt_2()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("Blocked sites ({})", self.rules.len())),
-                    )
+                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(
+                        animated_text(
+                            "site-count",
+                            format!("Blocked sites ({})", self.rules.len()),
+                            self.motion,
+                            window,
+                            cx,
+                        ),
+                    ))
                     .when(!self.rules.is_empty(), |d| {
                         let hint = if self.show_sites {
                             "Hide sites"
@@ -998,7 +1540,7 @@ impl Render for Panel {
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(move |b| b.bg(rgb(p.hover)))
+                                .hover(move |b| b.bg(p.secondary_glass.surface(16)))
                                 .tooltip(move |_, cx| cx.new(|_| VisibilityHint(hint)).into())
                                 .child(visibility_icon(p, self.show_sites))
                                 .on_click(cx.listener(|v, _, _, cx| {
@@ -1012,12 +1554,64 @@ impl Render for Panel {
                         )
                     }),
             )
-            .child(div().flex().items_center().gap_2().child(input).child(
-                button(p, "add", "Add", false).on_click(cx.listener(|v, _, _, cx| {
-                    let name = v.input.text.clone();
-                    v.update_rule(&name, true, cx);
-                })),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pr(px(3.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgba(if input_focused {
+                        0
+                    } else {
+                        p.secondary_glass.edge
+                    }))
+                    .bg(p.secondary_glass.surface(0))
+                    .child(input)
+                    .child(
+                        button(p, "add", "Add", None, false, window, cx, self.motion)
+                            .h(px(25.))
+                            .py_0()
+                            .flex()
+                            .items_center()
+                            .px_3()
+                            .rounded(px(7.))
+                            .bg(rgba(0))
+                            .border_0()
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let name = v.input.text.clone();
+                                v.update_rule(&name, true, cx);
+                            })),
+                    )
+                    .when(input_focused, |row| {
+                        row.child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, _| {
+                                    // Keep the focus stroke on whole device pixels at fractional DPI.
+                                    let scale = window.scale_factor();
+                                    let align =
+                                        |v: Pixels| px((f32::from(v) * scale).round() / scale);
+                                    let start = point(align(bounds.left()), align(bounds.top()));
+                                    let end = point(align(bounds.right()), align(bounds.bottom()));
+                                    let stroke = px((1.5 * scale).round() / scale);
+                                    window.paint_quad(
+                                        outline(
+                                            Bounds::from_corners(start, end),
+                                            rgba(if p.light { 0x394e63bd } else { 0xd1e6f6ae }),
+                                            BorderStyle::Solid,
+                                        )
+                                        .corner_radii(px(10.))
+                                        .border_widths(stroke),
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                    }),
+            )
             .when_some(self.error.clone(), |d, error| {
                 d.child(
                     div()
@@ -1026,82 +1620,91 @@ impl Render for Panel {
                         .child(format!("Error: {error}")),
                 )
             })
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(
-                        div()
-                            .id("rules")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.list_scroll)
-                            .children(self.rules.iter().enumerate().map(|(i, domain)| {
-                                div()
-                                    .min_h(px(42.))
-                                    .mb_1()
-                                    .px_3()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .rounded_md()
-                                    .hover(move |row| row.bg(rgba((p.control << 8) | 0x49)))
-                                    .when_else(
-                                        self.show_sites,
-                                        |row| {
-                                            let name = domain.clone();
+            .when(self.show_sites, |panel| {
+                panel.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .child(
+                            div()
+                                .id("rules")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.list_scroll)
+                                .children(self.rules.iter().enumerate().map(|(i, domain)| {
+                                    let name = domain.clone();
+                                    div()
+                                        .min_h(px(39.))
+                                        .mb_1()
+                                        .px_3()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded_md()
+                                        .hover(move |row| row.bg(rgba((p.control << 8) | 0x49)))
+                                        .child(div().flex_1().truncate().child(domain.clone()))
+                                        .when(!matches!(self.state, State::Locked(_)), |row| {
                                             row.child(
-                                                div().flex_1().truncate().child(domain.clone()),
+                                                div()
+                                                    .id(("unblock", i))
+                                                    .size(px(30.))
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .text_lg()
+                                                    .text_color(rgb(p.muted))
+                                                    .hover(move |b| {
+                                                        b.bg(p.secondary_glass.surface(16))
+                                                            .text_color(rgb(p.ink))
+                                                    })
+                                                    .child("×")
+                                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                                        v.update_rule(&name, false, cx)
+                                                    })),
                                             )
-                                            .when(
-                                                !matches!(self.state, State::Locked(_)),
-                                                |row| {
-                                                    row.child(
-                                                        div()
-                                                            .id(("unblock", i))
-                                                            .size(px(30.))
-                                                            .flex_none()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .rounded_full()
-                                                            .cursor_pointer()
-                                                            .text_lg()
-                                                            .text_color(rgb(p.muted))
-                                                            .hover(move |b| {
-                                                                b.bg(rgb(p.line))
-                                                                    .text_color(rgb(p.ink))
-                                                            })
-                                                            .child("×")
-                                                            .on_click(cx.listener(
-                                                                move |v, _, _, cx| {
-                                                                    v.update_rule(&name, false, cx)
-                                                                },
-                                                            )),
-                                                    )
-                                                },
-                                            )
-                                        },
-                                        |row| row.child(site_mask(p)),
-                                    )
-                            })),
-                    )
-                    .child(self.list_scrollbar(p)),
-            )
+                                        })
+                                })),
+                        )
+                        .child(self.list_scrollbar(p)),
+                )
+            })
     }
 }
 struct PopupSlide {
     hwnd: windows_sys::Win32::Foundation::HWND,
     x: i32,
-    y: i32,
+    full: [i32; 4],
+    target_height: i32,
     distance: i32,
     closing: bool,
     task: Option<Task<()>>,
 }
 
 impl PopupSlide {
-    fn open([x, y, w, h]: [i32; 4], window: &Window, cx: &Context<Panel>) -> Option<Self> {
+    fn height(available: i32, expanded: bool, locked: bool, scale: f32, window: &Window) -> i32 {
+        let trim = if locked {
+            f32::from(session_row_height(window)) * scale
+        } else {
+            0.
+        };
+        let compact = ((228. * scale - trim).round() as i32).clamp(1, available);
+        if expanded {
+            (available - trim.round() as i32).max(compact)
+        } else {
+            compact
+        }
+    }
+
+    fn open(
+        [x, y, w, h]: [i32; 4],
+        locked: bool,
+        window: &Window,
+        cx: &Context<Panel>,
+    ) -> Option<Self> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use windows_sys::Win32::UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*};
         let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
@@ -1109,30 +1712,35 @@ impl PopupSlide {
             return None;
         };
         let hwnd = handle.hwnd.get() as _;
-        let mut enabled = 0i32;
-        unsafe {
-            SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                (&mut enabled as *mut i32).cast(),
-                0,
-            )
-        };
-        let distance = if enabled != 0 {
+        let distance = if animations_enabled() {
             (28 * unsafe { GetDpiForWindow(hwnd) } as i32 + 48) / 96
         } else {
             0
         };
+        let full = [x, y, w, h];
+        let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.;
+        let target_height = Self::height(h, false, locked, scale, window);
+        let y = y + h - target_height;
+        let h = target_height;
         let mut slide = Self {
+            full,
+            target_height,
             hwnd,
             x,
-            y,
             distance,
             closing: false,
             task: None,
         };
         unsafe {
-            SetWindowPos(hwnd, HWND_TOP, x, y + distance, w, h, SWP_SHOWWINDOW);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y + distance,
+                w,
+                h,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            );
             SetForegroundWindow(hwnd);
         }
         if distance > 0 {
@@ -1141,6 +1749,68 @@ impl PopupSlide {
         Some(slide)
     }
 
+    fn resize_to_content(
+        &mut self,
+        expanded: bool,
+        locked: bool,
+        window: &Window,
+        cx: &Context<Panel>,
+    ) {
+        use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
+        let [x, y, width, full_height] = self.full;
+        let target = Self::height(full_height, expanded, locked, window.scale_factor(), window);
+        if self.target_height == target || self.closing {
+            return;
+        }
+        let hwnd = self.hwnd;
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return;
+        }
+        let bottom = y + full_height;
+        let from = rect.bottom - rect.top;
+        let motion = self.distance > 0 && from != target;
+        self.target_height = target;
+        // SetWindowPos delivers resize messages synchronously. Run it between
+        // GPUI updates so the resize callback can update the viewport and layout.
+        self.task = Some(cx.spawn_in(window, async move |_, cx| {
+            let start = Instant::now();
+            let seconds = if target > from { 0.20 } else { 0.16 };
+            let mut last = None;
+            loop {
+                let t = if motion {
+                    (start.elapsed().as_secs_f32() / seconds).min(1.)
+                } else {
+                    1.
+                };
+                let progress = t * t * (3. - 2. * t);
+                let height = from + ((target - from) as f32 * progress).round() as i32;
+                if last != Some(height) {
+                    let ok = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            std::ptr::null_mut(),
+                            x,
+                            bottom - height,
+                            width,
+                            height,
+                            SWP_NOACTIVATE | SWP_NOZORDER,
+                        )
+                    };
+                    if ok == 0 {
+                        break;
+                    }
+                    last = Some(height);
+                }
+                if t >= 1. {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+            }
+        }));
+    }
     fn animate(&mut self, from: i32, to: i32, window: &Window, cx: &Context<Panel>) {
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         let (hwnd, x, closing) = (self.hwnd, self.x, self.closing);
@@ -1200,7 +1870,7 @@ impl Panel {
         if slide.distance == 0 || unsafe { GetWindowRect(slide.hwnd, &mut rect) } == 0 {
             window.remove_window();
         } else {
-            slide.animate(rect.top, slide.y + slide.distance, window, cx);
+            slide.animate(rect.top, rect.top + slide.distance, window, cx);
         }
     }
 }
@@ -1213,6 +1883,9 @@ fn apply_backdrop(window: &Window, popup: bool) -> bool {
         DwmSetWindowAttribute,
     };
     use windows_sys::Win32::UI::Controls::MARGINS;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return false;
     };
@@ -1225,6 +1898,18 @@ fn apply_backdrop(window: &Window, popup: bool) -> bool {
         DWMSBT_MAINWINDOW
     };
     let hwnd = handle.hwnd.get() as _;
+    // Let Windows finish showing the window before assigning its persistent z-order.
+    window.on_next_frame(move |_, _| unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    });
     unsafe {
         if popup {
             DwmSetWindowAttribute(
@@ -1267,7 +1952,7 @@ pub fn run(popup: Option<[i32; 4]>) {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(460.), px(500.)), cx);
+        let bounds = Bounds::centered(None, size(px(432.), px(468.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1277,7 +1962,9 @@ pub fn run(popup: Option<[i32; 4]>) {
                 } else {
                     WindowKind::Normal
                 },
-                window_min_size: popup.is_none().then(|| size(px(390.), px(320.))),
+                window_min_size: popup
+                    .is_none()
+                    .then(|| size(px(366.), px(WINDOW_MIN_HEIGHT))),
                 is_movable: popup.is_none(),
                 is_resizable: popup.is_none(),
                 is_minimizable: popup.is_none(),
@@ -1288,20 +1975,26 @@ pub fn run(popup: Option<[i32; 4]>) {
                 ..Default::default()
             },
             move |window, cx| {
+                window.set_rem_size(px(15.));
                 let panel = cx.new(|cx| {
                     let mut panel = Panel::new(cx);
+                    cx.on_focus(&panel.focus, window, Panel::reset_caret)
+                        .detach();
+                    cx.on_blur(&panel.focus, window, Panel::reset_caret)
+                        .detach();
+                    cx.observe_window_activation(window, Panel::reset_caret)
+                        .detach();
                     panel.has_backdrop = apply_backdrop(window, popup.is_some());
                     if let Some(rect) = popup {
                         if panel.has_backdrop {
                             panel.glass = glass::backdrop(rect);
                         }
-                        panel.popup_slide = PopupSlide::open(rect, window, cx);
-                        cx.observe_window_activation(window, |view: &mut Panel, window, cx| {
-                            if !window.is_window_active() && view.pending.is_none() {
-                                view.dismiss_popup(window, cx);
-                            }
-                        })
-                        .detach();
+                        panel.popup_slide = PopupSlide::open(
+                            rect,
+                            matches!(panel.state, State::Locked(_)),
+                            window,
+                            cx,
+                        );
                     }
                     cx.observe_window_appearance(window, |_, _, cx| {
                         cx.notify();
@@ -1318,6 +2011,7 @@ pub fn run(popup: Option<[i32; 4]>) {
                         if view.pending.is_some() {
                             return false;
                         }
+                        view.countdown = None;
                         if popup.is_some() {
                             view.dismiss_popup(window, cx);
                             false

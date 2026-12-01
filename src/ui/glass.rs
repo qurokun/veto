@@ -1,4 +1,4 @@
-use gpui::RenderImage;
+use gpui::{Bounds, Pixels, RenderImage, Window, px};
 use image::{Frame, RgbaImage};
 use std::{ptr, sync::Arc};
 use windows_sys::Win32::{
@@ -40,7 +40,7 @@ fn effects_enabled() -> bool {
 
 // Take a low-resolution optical sample before showing the flyout. No desktop
 // pixels are written to disk. DWM supplies the live backdrop beneath the wash.
-pub(super) fn backdrop([x, y, w, h]: [i32; 4]) -> Option<Arc<RenderImage>> {
+pub(super) fn backdrop([x, y, w, h]: [i32; 4]) -> Option<std::rc::Rc<Backdrop>> {
     if !effects_enabled() || !(48..=4096).contains(&w) || !(48..=4096).contains(&h) {
         return None;
     }
@@ -89,7 +89,73 @@ pub(super) fn backdrop([x, y, w, h]: [i32; 4]) -> Option<Arc<RenderImage>> {
             DeleteDC(mem);
         }
         ReleaseDC(ptr::null_mut(), dc);
-        source.map(|source| Arc::new(RenderImage::new([Frame::new(refract(&source))])))
+        source.map(|source| {
+            std::rc::Rc::new(Backdrop {
+                height: h,
+                face: Arc::new(RenderImage::new([Frame::new(refract(&source))])),
+                source,
+                control: Default::default(),
+            })
+        })
+    }
+}
+
+pub(super) struct Backdrop {
+    pub(super) height: i32,
+    pub(super) face: Arc<RenderImage>,
+    source: RgbaImage,
+    control: std::cell::RefCell<Option<ControlImage>>,
+}
+
+struct ControlImage {
+    geometry: [i32; 6],
+    image: Arc<RenderImage>,
+}
+
+impl Backdrop {
+    // The duration capsule magnifies the same patch of desktop visible beneath it.
+    pub(super) fn paint_control(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+        use image::imageops::interpolate_bilinear;
+        let viewport = window.viewport_size();
+        let key = [
+            bounds.left(),
+            bounds.top() + px(self.height as f32 / window.scale_factor()) - viewport.height,
+            bounds.size.width,
+            bounds.size.height,
+            viewport.width,
+            px(self.height as f32 / window.scale_factor()),
+        ]
+        .map(|p| f32::from(p).round() as i32);
+        let [left, top, w, h, vw, vh] = key;
+        if w < 2 || h < 2 || vw < 1 || vh < 1 {
+            return;
+        }
+        let mut cached = self.control.borrow_mut();
+        if cached.as_ref().is_none_or(|old| old.geometry != key) {
+            let (sw, sh) = self.source.dimensions();
+            let pixels = RgbaImage::from_fn(w as u32, h as u32, |x, y| {
+                let u = (x as f32 + 0.5) / w as f32 * 2. - 1.;
+                let v = (y as f32 + 0.5) / h as f32 * 2. - 1.;
+                let bulge = (1. - u * u) * (1. - v * v);
+                let sx = ((left as f32 + x as f32 - u * bulge * 12.) / vw as f32 * sw as f32)
+                    .clamp(0., (sw - 1) as f32);
+                let sy = ((top as f32 + y as f32 - v * bulge * 7.) / vh as f32 * sh as f32)
+                    .clamp(0., (sh - 1) as f32);
+                let mut c = interpolate_bilinear(&self.source, sx, sy).unwrap();
+                c[3] = 52;
+                c
+            });
+            if let Some(old) = cached.take() {
+                let _ = window.drop_image(old.image);
+            }
+            *cached = Some(ControlImage {
+                geometry: key,
+                image: Arc::new(RenderImage::new([Frame::new(pixels)])),
+            });
+        }
+        if let Some(c) = cached.as_ref() {
+            let _ = window.paint_image(bounds, px(h as f32 / 2.).into(), c.image.clone(), 0, false);
+        }
     }
 }
 
@@ -106,7 +172,11 @@ fn refract(source: &RgbaImage) -> RgbaImage {
         let sx = x as f32 - 0.10 * w as f32 * u * curve;
         let sy = y as f32 - 0.12 * h as f32 * v * curve;
         let mut color = interpolate_bilinear(&soft, sx, sy).unwrap_or(soft[(x, y)]);
-        color[3] = 104;
+        let luma = 0.072 * color[0] as f32 + 0.715 * color[1] as f32 + 0.213 * color[2] as f32;
+        for component in &mut color.0[..3] {
+            *component = (luma + (*component as f32 - luma) * 0.45).round() as u8;
+        }
+        color[3] = 57;
         color
     })
 }
@@ -116,10 +186,12 @@ mod tests {
     use super::*;
     #[test]
     fn bends_the_background_without_painting_an_outline() {
-        let ramp = RgbaImage::from_fn(101, 101, |x, y| image::Rgba([x as u8, y as u8, 60, 255]));
+        let ramp = RgbaImage::from_fn(101, 101, |x, _| {
+            image::Rgba([x as u8, x as u8, x as u8, 255])
+        });
         let result = refract(&ramp);
         assert!(result[(20, 50)][0] > ramp[(20, 50)][0] + 2);
         assert!(result[(80, 50)][0] < ramp[(80, 50)][0] - 2);
-        assert!(result.pixels().all(|p| p[2] == 60 && p[3] == 104));
+        assert!(result.pixels().all(|p| p[0] == p[2] && p[3] == 57));
     }
 }
