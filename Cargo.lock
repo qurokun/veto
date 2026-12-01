@@ -5059,6 +5059,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "image",
  "raw-window-handle",
  "serde",
  "serde_json",

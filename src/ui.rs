@@ -1,3 +1,4 @@
+mod glass;
 use gpui::{prelude::*, *};
 use std::{
     cell::Cell,
@@ -18,8 +19,6 @@ struct Palette {
     control: u32,
     card: u32,
     backdrop_tint: u32,
-    site_fill: u32,
-    site_edge: u32,
     hover: u32,
     inverse: u32,
     primary_hover: u32,
@@ -39,9 +38,7 @@ impl Palette {
                 line: 0x515151,
                 control: 0x373737,
                 card: 0x303030,
-                backdrop_tint: 0x30303099,
-                site_fill: 0x37373799,
-                site_edge: 0x00000000,
+                backdrop_tint: 0x1b202c85,
                 hover: 0x464646,
                 inverse: 0x181818,
                 primary_hover: 0xd7d7d7,
@@ -55,9 +52,7 @@ impl Palette {
                 line: 0xd6d6d6,
                 control: 0xffffff,
                 card: 0xf7f7f7,
-                backdrop_tint: 0xe8edf268,
-                site_fill: 0xffffff55,
-                site_edge: 0x586a801f,
+                backdrop_tint: 0xf3f6fa44,
                 hover: 0xeeeeee,
                 inverse: 0xffffff,
                 primary_hover: 0x383838,
@@ -184,6 +179,7 @@ impl LockDuration {
     }
 }
 struct Panel {
+    glass: Option<std::sync::Arc<RenderImage>>,
     has_backdrop: bool,
     list_scroll: ScrollHandle,
     thumb_grab: Rc<Cell<Option<Pixels>>>,
@@ -223,6 +219,7 @@ impl Panel {
     }
     fn new(cx: &mut Context<Self>) -> Self {
         let mut panel = Self {
+            glass: None,
             has_backdrop: false,
             list_scroll: ScrollHandle::new(),
             thumb_grab: Rc::default(),
@@ -476,13 +473,21 @@ fn button(
         .id(id)
         .px_4()
         .py(px(6.))
-        .rounded_lg()
+        .rounded_full()
         .border_1()
         .cursor_pointer()
         .text_sm()
-        .bg(rgb(if primary { p.ink } else { p.control }))
+        .bg(rgba(if primary {
+            (p.ink << 8) | 0xff
+        } else {
+            (p.control << 8) | 0x90
+        }))
         .text_color(rgb(if primary { p.inverse } else { p.ink }))
-        .border_color(rgb(if primary { p.ink } else { p.line }))
+        .border_color(rgba(if primary {
+            (p.ink << 8) | 0xff
+        } else {
+            (p.line << 8) | 0x50
+        }))
         .hover(move |e| e.bg(rgb(if primary { p.primary_hover } else { p.card })))
         .child(label)
 }
@@ -567,7 +572,7 @@ impl Panel {
             .border_1()
             .border_color(rgb(p.line))
             .rounded_md()
-            .bg(rgb(p.control))
+            .bg(rgba((p.control << 8) | 0x90))
             .child(
                 div()
                     .id(("duration-value", unit as usize))
@@ -711,10 +716,14 @@ impl Panel {
             .overflow_hidden()
             .h(px(34.))
             .px_3()
-            .bg(rgb(if focused { p.control } else { p.card }))
+            .bg(rgba((p.control << 8) | if focused { 0xc8 } else { 0x86 }))
             .border_1()
-            .border_color(rgb(if focused { p.ink } else { p.line }))
-            .rounded_lg()
+            .border_color(rgba(if focused {
+                (p.ink << 8) | 0xb0
+            } else {
+                (p.line << 8) | 0x50
+            }))
+            .rounded_full()
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
                 MouseButton::Left,
@@ -851,9 +860,32 @@ impl Render for Panel {
                 (p.card << 8) | 0xff
             }))
             .text_color(rgb(p.ink))
-            .font_family("Segoe UI")
+            .font_family("Segoe UI Variable Text")
             .p_5()
             .gap_3()
+            .when_some(self.glass.clone(), |panel, lens| {
+                panel
+                    .child(
+                        img(lens)
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .object_fit(ObjectFit::Fill),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .bg(linear_gradient(
+                                140.,
+                                linear_color_stop(rgba((p.control << 8) | 0x59), 0.),
+                                linear_color_stop(rgba((p.card << 8) | 0x1f), 1.),
+                            )),
+                    )
+            })
             .child(
                 div().flex().items_center().justify_between().child(
                     div()
@@ -867,7 +899,7 @@ impl Render for Panel {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .bg(rgb(p.card))
+                                .bg(rgba((p.card << 8) | 0x78))
                                 .rounded_full()
                                 .px_3()
                                 .py(px(3.))
@@ -894,11 +926,6 @@ impl Render for Panel {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .bg(rgb(p.card))
-                        .border_1()
-                        .border_color(rgb(p.line))
-                        .rounded_lg()
-                        .px_3()
                         .py(px(9.))
                         .when(
                             matches!(self.state, State::Stopped | State::Running),
@@ -1019,9 +1046,7 @@ impl Render for Panel {
                                     .items_center()
                                     .justify_between()
                                     .rounded_md()
-                                    .bg(rgba(p.site_fill))
-                                    .border_1()
-                                    .border_color(rgba(p.site_edge))
+                                    .hover(move |row| row.bg(rgba((p.control << 8) | 0x49)))
                                     .when_else(
                                         self.show_sites,
                                         |row| {
@@ -1267,6 +1292,9 @@ pub fn run(popup: Option<[i32; 4]>) {
                     let mut panel = Panel::new(cx);
                     panel.has_backdrop = apply_backdrop(window, popup.is_some());
                     if let Some(rect) = popup {
+                        if panel.has_backdrop {
+                            panel.glass = glass::backdrop(rect);
+                        }
                         panel.popup_slide = PopupSlide::open(rect, window, cx);
                         cx.observe_window_activation(window, |view: &mut Panel, window, cx| {
                             if !window.is_window_active() && view.pending.is_none() {
