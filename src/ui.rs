@@ -1,13 +1,72 @@
 use gpui::{prelude::*, *};
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use veto::{
     lifecycle::{self, State},
     policy::site_domain,
 };
 
-const INK: u32 = 0x171717;
-const MUTED: u32 = 0x606060;
-const LINE: u32 = 0xd6d6d6;
+#[derive(Clone, Copy)]
+struct Palette {
+    ink: u32,
+    muted: u32,
+    line: u32,
+    control: u32,
+    card: u32,
+    backdrop_tint: u32,
+    site_fill: u32,
+    site_edge: u32,
+    hover: u32,
+    inverse: u32,
+    primary_hover: u32,
+    selection: u32,
+    mask: [u32; 4],
+}
+
+impl Palette {
+    fn for_window(appearance: WindowAppearance) -> Self {
+        if matches!(
+            appearance,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        ) {
+            Self {
+                ink: 0xf2f2f2,
+                muted: 0xbdbdbd,
+                line: 0x515151,
+                control: 0x373737,
+                card: 0x303030,
+                backdrop_tint: 0x30303099,
+                site_fill: 0x37373799,
+                site_edge: 0x00000000,
+                hover: 0x464646,
+                inverse: 0x181818,
+                primary_hover: 0xd7d7d7,
+                selection: 0x595959,
+                mask: [0x525252, 0x595959, 0x606060, 0x676767],
+            }
+        } else {
+            Self {
+                ink: 0x171717,
+                muted: 0x606060,
+                line: 0xd6d6d6,
+                control: 0xffffff,
+                card: 0xf7f7f7,
+                backdrop_tint: 0xe8edf268,
+                site_fill: 0xffffff55,
+                site_edge: 0x586a801f,
+                hover: 0xeeeeee,
+                inverse: 0xffffff,
+                primary_hover: 0x383838,
+                selection: 0xd4d4d4,
+                mask: [0xc2c2c2, 0xcacaca, 0xd2d2d2, 0xdadada],
+            }
+        }
+    }
+}
 
 // The policy accepts ASCII DNS names (including Punycode). Keeping the field
 // ASCII also makes caret positions identical to byte offsets.
@@ -125,6 +184,10 @@ impl LockDuration {
     }
 }
 struct Panel {
+    has_backdrop: bool,
+    list_scroll: ScrollHandle,
+    thumb_grab: Rc<Cell<Option<Pixels>>>,
+    popup_slide: Option<PopupSlide>,
     input: DomainField,
     focus: FocusHandle,
     duration: LockDuration,
@@ -160,6 +223,10 @@ impl Panel {
     }
     fn new(cx: &mut Context<Self>) -> Self {
         let mut panel = Self {
+            has_backdrop: false,
+            list_scroll: ScrollHandle::new(),
+            thumb_grab: Rc::default(),
+            popup_slide: None,
             input: DomainField::default(),
             focus: cx.focus_handle(),
             duration: LockDuration::default(),
@@ -199,13 +266,11 @@ impl Panel {
         self.refresh(cx);
         cx.notify();
     }
-    fn can_change_session(&self, start: bool) -> bool {
-        self.pending.is_none()
-            && !matches!(self.state, State::Locked(_))
-            && (!start || self.duration.total() > 0)
+    fn can_change_session(&self) -> bool {
+        self.pending.is_none() && !matches!(self.state, State::Locked(_))
     }
     fn change_session(&mut self, start: bool, cx: &mut Context<Self>) {
-        if !self.can_change_session(start) {
+        if !self.can_change_session() {
             return;
         }
         let minutes = self.duration.total();
@@ -401,7 +466,12 @@ impl EntityInputHandler for Panel {
         None
     }
 }
-fn button(id: impl Into<ElementId>, label: &'static str, primary: bool) -> Stateful<Div> {
+fn button(
+    p: Palette,
+    id: impl Into<ElementId>,
+    label: &'static str,
+    primary: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .px_4()
@@ -410,20 +480,21 @@ fn button(id: impl Into<ElementId>, label: &'static str, primary: bool) -> State
         .border_1()
         .cursor_pointer()
         .text_sm()
-        .bg(rgb(if primary { INK } else { 0xffffff }))
-        .text_color(rgb(if primary { 0xffffff } else { INK }))
-        .border_color(rgb(if primary { INK } else { LINE }))
-        .hover(move |e| e.bg(rgb(if primary { 0x383838 } else { 0xf3f3f3 })))
+        .bg(rgb(if primary { p.ink } else { p.control }))
+        .text_color(rgb(if primary { p.inverse } else { p.ink }))
+        .border_color(rgb(if primary { p.ink } else { p.line }))
+        .hover(move |e| e.bg(rgb(if primary { p.primary_hover } else { p.card })))
         .child(label)
 }
 
 struct VisibilityHint(&'static str);
 impl Render for VisibilityHint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::for_window(window.appearance());
         div()
             .rounded_md()
-            .bg(rgb(INK))
-            .text_color(rgb(0xffffff))
+            .bg(rgb(p.ink))
+            .text_color(rgb(p.inverse))
             .text_xs()
             .px_2()
             .py_1()
@@ -431,7 +502,7 @@ impl Render for VisibilityHint {
     }
 }
 
-fn visibility_icon(hide: bool) -> impl IntoElement {
+fn visibility_icon(p: Palette, hide: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -452,21 +523,20 @@ fn visibility_icon(hide: bool) -> impl IntoElement {
                 eye.close();
             }
             if let Ok(path) = eye.build() {
-                window.paint_path(path, rgb(MUTED));
+                window.paint_path(path, rgb(p.muted));
             }
         },
     )
     .size(px(20.))
 }
 
-fn site_mask() -> impl IntoElement {
+fn site_mask(p: Palette) -> impl IntoElement {
     // An opaque, fixed-size pattern reveals neither the hostname nor its length.
     const TILES: [&[u8]; 3] = [
         b"1232101232210123",
         b"2123210321232121",
         b"3210123212101232",
     ];
-    const SHADES: [u32; 4] = [0xc2c2c2, 0xcacaca, 0xd2d2d2, 0xdadada];
     let tile = px(5.);
     canvas(
         |_, _, _| (),
@@ -476,7 +546,7 @@ fn site_mask() -> impl IntoElement {
                     let origin = bounds.origin + point(tile * x as f32, tile * y as f32);
                     window.paint_quad(fill(
                         Bounds::new(origin, size(tile, tile)),
-                        rgb(SHADES[(shade - b'0') as usize]),
+                        rgb(p.mask[(shade - b'0') as usize]),
                     ));
                 }
             }
@@ -486,7 +556,7 @@ fn site_mask() -> impl IntoElement {
     .h(tile * TILES.len() as f32)
 }
 impl Panel {
-    fn duration_control(&self, unit: Unit, cx: &Context<Self>) -> Div {
+    fn duration_control(&self, p: Palette, unit: Unit, cx: &Context<Self>) -> Div {
         let value = self.duration.value(unit);
         let label = unit.label();
         let open = self.picker == Some(unit) && self.pending.is_none();
@@ -495,9 +565,9 @@ impl Panel {
             .flex()
             .items_center()
             .border_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(p.line))
             .rounded_md()
-            .bg(rgb(0xffffff))
+            .bg(rgb(p.control))
             .child(
                 div()
                     .id(("duration-value", unit as usize))
@@ -522,7 +592,7 @@ impl Panel {
                     .flex()
                     .flex_col()
                     .border_l_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(p.line))
                     .children([(true, "▴"), (false, "▾")].into_iter().map(|(up, arrow)| {
                         let enabled = !up || self.duration.hours < Unit::Hours.max();
                         div()
@@ -534,14 +604,14 @@ impl Panel {
                             .items_center()
                             .text_xs()
                             .child(arrow)
-                            .when(!enabled, |b| b.text_color(rgb(0xbbbbbb)))
+                            .when(!enabled, |b| b.text_color(rgb(p.muted)))
                             .when(enabled, |b| {
-                                b.cursor_pointer().hover(|b| b.bg(rgb(0xeeeeee))).on_click(
-                                    cx.listener(move |view, _, _, cx| {
+                                b.cursor_pointer()
+                                    .hover(move |b| b.bg(rgb(p.hover)))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
                                         view.duration.step(unit, up);
                                         cx.notify();
-                                    }),
-                                )
+                                    }))
                             })
                     })),
             )
@@ -551,12 +621,12 @@ impl Panel {
                         anchored()
                             .snap_to_window_with_margin(px(8.))
                             .offset(point(px(0.), px(5.)))
-                            .child(self.options(unit, cx)),
+                            .child(self.options(p, unit, cx)),
                     )),
                 )
             })
     }
-    fn options(&self, unit: Unit, cx: &Context<Self>) -> Stateful<Div> {
+    fn options(&self, p: Palette, unit: Unit, cx: &Context<Self>) -> Stateful<Div> {
         div()
             .id(("duration-options", unit as usize))
             .track_focus(&self.picker_focus)
@@ -577,10 +647,10 @@ impl Panel {
             .w(px(200.))
             .max_h(px(160.))
             .overflow_y_scroll()
-            .bg(rgb(0xffffff))
+            .bg(rgb(p.control))
             .shadow_md()
             .border_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(p.line))
             .rounded_lg()
             .child(
                 div().flex().flex_wrap().p_1().children(
@@ -605,8 +675,8 @@ impl Panel {
                                 .text_sm()
                                 .when_else(
                                     selected,
-                                    |b| b.bg(rgb(INK)).text_color(rgb(0xffffff)),
-                                    |b| b.hover(|b| b.bg(rgb(0xeeeeee))),
+                                    |b| b.bg(rgb(p.ink)).text_color(rgb(p.inverse)),
+                                    |b| b.hover(move |b| b.bg(rgb(p.hover))),
                                 )
                                 .child(format!("{value:02}"))
                                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -619,12 +689,13 @@ impl Panel {
             )
     }
     fn domain_input(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let p = Palette::for_window(window.appearance());
         let field = &self.input;
         let focus = &self.focus;
         let focused = focus.is_focused(window);
         let r = field.range();
         let t = &field.text;
-        let caret = || div().w(px(1.)).h(px(17.)).bg(rgb(INK));
+        let caret = || div().w(px(1.)).h(px(17.)).bg(rgb(p.ink));
         let owner = cx.entity();
         let field_focus = focus.clone();
         let click_focus = focus.clone();
@@ -640,9 +711,9 @@ impl Panel {
             .overflow_hidden()
             .h(px(34.))
             .px_3()
-            .bg(rgb(if focused { 0xffffff } else { 0xf8f8f8 }))
+            .bg(rgb(if focused { p.control } else { p.card }))
             .border_1()
-            .border_color(rgb(if focused { INK } else { LINE }))
+            .border_color(rgb(if focused { p.ink } else { p.line }))
             .rounded_lg()
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
@@ -671,7 +742,7 @@ impl Panel {
             .when(focused && field.cursor == r.start, |d| d.child(caret()))
             .child(
                 div()
-                    .when(focused, |d| d.bg(rgb(0xd4d4d4)))
+                    .when(focused, |d| d.bg(rgb(p.selection)))
                     .child(t[r.clone()].to_owned()),
             )
             .when(focused && !r.is_empty() && field.cursor == r.end, |d| {
@@ -679,12 +750,90 @@ impl Panel {
             })
             .child(t[r.end..].to_owned())
             .when(t.is_empty(), |d| {
-                d.child(div().text_color(rgb(MUTED)).child("Domain or URL"))
+                d.child(div().text_color(rgb(p.muted)).child("Domain or URL"))
             })
     }
 }
+impl Panel {
+    fn list_scrollbar(&self, palette: Palette) -> impl IntoElement {
+        let scroll = self.list_scroll.clone();
+        let grab = self.thumb_grab.clone();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |track, hit, window, _| {
+                let range = scroll.max_offset().height;
+                let height = track.size.height;
+                if range <= px(0.) || height <= px(1.) {
+                    grab.set(None);
+                    return;
+                }
+                let thumb = (height * (height / (height + range)))
+                    .max(px(22.))
+                    .min(height);
+                let travel = height - thumb;
+                if travel <= px(0.) {
+                    return;
+                }
+                let top = track.top() + travel * (-scroll.offset().y / range).clamp(0., 1.);
+                let bounds = Bounds::new(point(track.left() + px(3.), top), size(px(4.), thumb));
+                window.paint_quad(
+                    fill(bounds, rgba((palette.muted << 8) | 0xa3)).corner_radii(px(2.)),
+                );
+
+                let move_thumb = move |y: Pixels, offset: Pixels| {
+                    let fraction = ((y - track.top() - offset) / travel).clamp(0., 1.);
+                    scroll.set_offset(point(px(0.), -range * fraction));
+                };
+                let drag = grab.clone();
+                let seek = move_thumb.clone();
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hit.is_hovered(window)
+                    {
+                        let y = ev.position.y;
+                        let offset = if y >= top && y <= top + thumb {
+                            y - top
+                        } else {
+                            thumb / 2.
+                        };
+                        drag.set(Some(offset));
+                        seek(y, offset);
+                        window.refresh();
+                        cx.stop_propagation();
+                    }
+                });
+                let drag = grab.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, _| {
+                    if phase == DispatchPhase::Capture
+                        && let Some(offset) = drag.get()
+                    {
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            move_thumb(ev.position.y, offset);
+                            window.refresh();
+                        } else {
+                            drag.set(None);
+                        }
+                    }
+                });
+                window.on_mouse_event(move |ev: &MouseUpEvent, _, _, _| {
+                    if ev.button == MouseButton::Left {
+                        grab.set(None);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right(px(-12.))
+        .w(px(10.))
+    }
+}
+
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::for_window(window.appearance());
         let (status, action) = match self.state {
             State::Running => ("Blocking", "Stop"),
             State::Stopped => ("Stopped", "Start"),
@@ -696,8 +845,12 @@ impl Render for Panel {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0xffffff))
-            .text_color(rgb(INK))
+            .bg(rgba(if self.has_backdrop {
+                p.backdrop_tint
+            } else {
+                (p.card << 8) | 0xff
+            }))
+            .text_color(rgb(p.ink))
             .font_family("Segoe UI")
             .p_5()
             .gap_3()
@@ -714,15 +867,15 @@ impl Render for Panel {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .bg(rgb(0xf3f3f3))
+                                .bg(rgb(p.card))
                                 .rounded_full()
                                 .px_3()
                                 .py(px(3.))
                                 .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(p.muted))
                                 .child(div().size_2().rounded_full().bg(rgb(
                                     if matches!(self.state, State::Running | State::Locked(_)) {
-                                        INK
+                                        p.ink
                                     } else {
                                         0x888888
                                     },
@@ -741,9 +894,9 @@ impl Render for Panel {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .bg(rgb(0xf7f7f7))
+                        .bg(rgb(p.card))
                         .border_1()
-                        .border_color(rgb(0xe8e8e8))
+                        .border_color(rgb(p.line))
                         .rounded_lg()
                         .px_3()
                         .py(px(9.))
@@ -759,8 +912,8 @@ impl Render for Panel {
                                         .gap_2()
                                         .flex_wrap()
                                         .child(div().text_sm().child("Time lock"))
-                                        .child(self.duration_control(Unit::Hours, cx))
-                                        .child(self.duration_control(Unit::Minutes, cx)),
+                                        .child(self.duration_control(p, Unit::Hours, cx))
+                                        .child(self.duration_control(p, Unit::Minutes, cx)),
                                 )
                             },
                         )
@@ -769,14 +922,14 @@ impl Render for Panel {
                                 && self.duration.total() > 0
                                 && self.pending.is_none(),
                             |row| {
-                                row.child(button("lock-running", "Lock", false).on_click(
+                                row.child(button(p, "lock-running", "Lock", false).on_click(
                                     cx.listener(|v, _, _, cx| v.change_session(true, cx)),
                                 ))
                             },
                         )
                         .child(
-                            button("toggle", self.pending.unwrap_or(action), true).when_else(
-                                self.can_change_session(self.state == State::Stopped),
+                            button(p, "toggle", self.pending.unwrap_or(action), true).when_else(
+                                self.can_change_session(),
                                 |b| {
                                     b.on_click(cx.listener(|v, _, _, cx| {
                                         v.change_session(v.state == State::Stopped, cx)
@@ -785,7 +938,7 @@ impl Render for Panel {
                                 |b| {
                                     b.cursor(CursorStyle::Arrow)
                                         .opacity(0.4)
-                                        .hover(|b| b.bg(rgb(INK)))
+                                        .hover(move |b| b.bg(rgb(p.ink)))
                                 },
                             ),
                         ),
@@ -818,9 +971,9 @@ impl Render for Panel {
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(|b| b.bg(rgb(0xf2f2f2)))
+                                .hover(move |b| b.bg(rgb(p.hover)))
                                 .tooltip(move |_, cx| cx.new(|_| VisibilityHint(hint)).into())
-                                .child(visibility_icon(self.show_sites))
+                                .child(visibility_icon(p, self.show_sites))
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     v.show_sites = !v.show_sites;
                                     if !v.show_sites {
@@ -833,7 +986,7 @@ impl Render for Panel {
                     }),
             )
             .child(div().flex().items_center().gap_2().child(input).child(
-                button("add", "Add", false).on_click(cx.listener(|v, _, _, cx| {
+                button(p, "add", "Add", false).on_click(cx.listener(|v, _, _, cx| {
                     let name = v.input.text.clone();
                     v.update_rule(&name, true, cx);
                 })),
@@ -842,54 +995,246 @@ impl Render for Panel {
                 d.child(
                     div()
                         .text_sm()
-                        .text_color(rgb(INK))
+                        .text_color(rgb(p.ink))
                         .child(format!("Error: {error}")),
                 )
             })
-            .child(div().id("rules").flex_1().overflow_y_scroll().children(
-                self.rules.iter().enumerate().map(|(i, domain)| {
-                    div()
-                        .min_h(px(42.))
-                        .mb_1()
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .rounded_md()
-                        .bg(rgb(0xf7f7f7))
-                        .when_else(
-                            self.show_sites,
-                            |row| {
-                                let name = domain.clone();
-                                row.child(div().flex_1().truncate().child(domain.clone()))
-                                    .when(!matches!(self.state, State::Locked(_)), |row| {
-                                        row.child(
-                                            div()
-                                                .id(("unblock", i))
-                                                .size(px(30.))
-                                                .flex_none()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded_full()
-                                                .cursor_pointer()
-                                                .text_lg()
-                                                .text_color(rgb(MUTED))
-                                                .hover(|b| b.bg(rgb(0xe8e8e8)).text_color(rgb(INK)))
-                                                .child("×")
-                                                .on_click(cx.listener(move |v, _, _, cx| {
-                                                    v.update_rule(&name, false, cx)
-                                                })),
-                                        )
-                                    })
-                            },
-                            |row| row.child(site_mask()),
-                        )
-                }),
-            ))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(
+                        div()
+                            .id("rules")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.list_scroll)
+                            .children(self.rules.iter().enumerate().map(|(i, domain)| {
+                                div()
+                                    .min_h(px(42.))
+                                    .mb_1()
+                                    .px_3()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded_md()
+                                    .bg(rgba(p.site_fill))
+                                    .border_1()
+                                    .border_color(rgba(p.site_edge))
+                                    .when_else(
+                                        self.show_sites,
+                                        |row| {
+                                            let name = domain.clone();
+                                            row.child(
+                                                div().flex_1().truncate().child(domain.clone()),
+                                            )
+                                            .when(
+                                                !matches!(self.state, State::Locked(_)),
+                                                |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id(("unblock", i))
+                                                            .size(px(30.))
+                                                            .flex_none()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .text_lg()
+                                                            .text_color(rgb(p.muted))
+                                                            .hover(move |b| {
+                                                                b.bg(rgb(p.line))
+                                                                    .text_color(rgb(p.ink))
+                                                            })
+                                                            .child("×")
+                                                            .on_click(cx.listener(
+                                                                move |v, _, _, cx| {
+                                                                    v.update_rule(&name, false, cx)
+                                                                },
+                                                            )),
+                                                    )
+                                                },
+                                            )
+                                        },
+                                        |row| row.child(site_mask(p)),
+                                    )
+                            })),
+                    )
+                    .child(self.list_scrollbar(p)),
+            )
     }
 }
-pub fn run() {
+struct PopupSlide {
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    x: i32,
+    y: i32,
+    distance: i32,
+    closing: bool,
+    task: Option<Task<()>>,
+}
+
+impl PopupSlide {
+    fn open([x, y, w, h]: [i32; 4], window: &Window, cx: &Context<Panel>) -> Option<Self> {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*};
+        let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+        else {
+            return None;
+        };
+        let hwnd = handle.hwnd.get() as _;
+        let mut enabled = 0i32;
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut enabled as *mut i32).cast(),
+                0,
+            )
+        };
+        let distance = if enabled != 0 {
+            (28 * unsafe { GetDpiForWindow(hwnd) } as i32 + 48) / 96
+        } else {
+            0
+        };
+        let mut slide = Self {
+            hwnd,
+            x,
+            y,
+            distance,
+            closing: false,
+            task: None,
+        };
+        unsafe {
+            SetWindowPos(hwnd, HWND_TOP, x, y + distance, w, h, SWP_SHOWWINDOW);
+            SetForegroundWindow(hwnd);
+        }
+        if distance > 0 {
+            slide.animate(y + distance, y, window, cx);
+        }
+        Some(slide)
+    }
+
+    fn animate(&mut self, from: i32, to: i32, window: &Window, cx: &Context<Panel>) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let (hwnd, x, closing) = (self.hwnd, self.x, self.closing);
+        self.task = Some(cx.spawn_in(window, async move |_, cx| {
+            let start = Instant::now();
+            let duration = if closing { 0.13 } else { 0.19 };
+            loop {
+                let t = (start.elapsed().as_secs_f32() / duration).min(1.);
+                let eased = if closing {
+                    t * t
+                } else {
+                    1. - (1. - t).powi(3)
+                };
+                let y = from + ((to - from) as f32 * eased).round() as i32;
+                if cx
+                    .update(|window, _| {
+                        unsafe {
+                            SetWindowPos(
+                                hwnd,
+                                std::ptr::null_mut(),
+                                x,
+                                y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            )
+                        };
+                        if closing && t >= 1. {
+                            window.remove_window();
+                        }
+                    })
+                    .is_err()
+                    || t >= 1.
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+            }
+        }));
+    }
+}
+
+impl Panel {
+    fn dismiss_popup(&mut self, window: &mut Window, cx: &Context<Self>) {
+        use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+        let Some(slide) = &mut self.popup_slide else {
+            window.remove_window();
+            return;
+        };
+        if slide.closing {
+            return;
+        }
+        slide.closing = true;
+        let mut rect = RECT::default();
+        if slide.distance == 0 || unsafe { GetWindowRect(slide.hwnd, &mut rect) } == 0 {
+            window.remove_window();
+        } else {
+            slide.animate(rect.top, slide.y + slide.distance, window, cx);
+        }
+    }
+}
+
+fn apply_backdrop(window: &Window, popup: bool) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
+        DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::UI::Controls::MARGINS;
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return false;
+    };
+    let material = if popup {
+        DWMSBT_TRANSIENTWINDOW
+    } else {
+        DWMSBT_MAINWINDOW
+    };
+    let hwnd = handle.hwnd.get() as _;
+    unsafe {
+        if popup {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&DWMWCP_ROUND as *const i32).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
+        let frame = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        if DwmExtendFrameIntoClientArea(hwnd, &frame) < 0 {
+            return false;
+        }
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            (&material as *const i32).cast(),
+            size_of_val(&material) as u32,
+        ) >= 0
+    }
+}
+
+pub fn run(popup: Option<[i32; 4]>) {
+    if popup.is_some() {
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        // The taskbar supplies screen pixels, including on scaled displays.
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    }
     Application::new().run(move |cx| {
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -901,20 +1246,57 @@ pub fn run() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(390.), px(320.))),
-                titlebar: Some(TitlebarOptions {
+                show: popup.is_none(),
+                kind: if popup.is_some() {
+                    WindowKind::PopUp
+                } else {
+                    WindowKind::Normal
+                },
+                window_min_size: popup.is_none().then(|| size(px(390.), px(320.))),
+                is_movable: popup.is_none(),
+                is_resizable: popup.is_none(),
+                is_minimizable: popup.is_none(),
+                titlebar: popup.is_none().then(|| TitlebarOptions {
                     title: Some("veto".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
             move |window, cx| {
-                let panel = cx.new(|cx| Panel::new(cx));
+                let panel = cx.new(|cx| {
+                    let mut panel = Panel::new(cx);
+                    panel.has_backdrop = apply_backdrop(window, popup.is_some());
+                    if let Some(rect) = popup {
+                        panel.popup_slide = PopupSlide::open(rect, window, cx);
+                        cx.observe_window_activation(window, |view: &mut Panel, window, cx| {
+                            if !window.is_window_active() && view.pending.is_none() {
+                                view.dismiss_popup(window, cx);
+                            }
+                        })
+                        .detach();
+                    }
+                    cx.observe_window_appearance(window, |_, _, cx| {
+                        cx.notify();
+                    })
+                    .detach();
+                    panel
+                });
                 let current = panel.downgrade();
-                window.on_window_should_close(cx, move |_, cx| {
-                    current
-                        .upgrade()
-                        .is_none_or(|p| p.read(cx).pending.is_none())
+                window.on_window_should_close(cx, move |window, cx| {
+                    let Some(panel) = current.upgrade() else {
+                        return true;
+                    };
+                    panel.update(cx, |view, cx| {
+                        if view.pending.is_some() {
+                            return false;
+                        }
+                        if popup.is_some() {
+                            view.dismiss_popup(window, cx);
+                            false
+                        } else {
+                            true
+                        }
+                    })
                 });
                 panel
             },

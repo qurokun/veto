@@ -5059,6 +5059,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "socket2",
@@ -5066,6 +5067,14 @@ dependencies = [
  "tokio",
  "url",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "veto-taskbar"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "veto",
 ]
 
 [[package]]

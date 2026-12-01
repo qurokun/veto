@@ -314,6 +314,7 @@ tokio::select! {result=crate::proxy::serve_bound(listener,addr,store)=>result,_=
             Command::Status => Reply::Status {
                 port: self.session.port,
                 locked_minutes: self.session.minutes(now),
+                locked_seconds: Some(self.session.until.saturating_sub(now)),
             },
             Command::List => Reply::Rules(self.store.read()?),
             Command::Update { host, block } => {
@@ -376,6 +377,11 @@ mod tests {
             assert!(matches!(call(Command::List)?, Reply::ImportRequired));
             call(Command::Import(BTreeSet::from(["example.test".into()])))?;
             call(Command::Import(BTreeSet::new()))?;
+            assert!(matches!(
+                call(Command::Status)?,
+                Reply::Status { locked_minutes, locked_seconds: Some(s), .. }
+                    if s > 0 && s.div_ceil(60) == locked_minutes
+            ));
             call(Command::Update {
                 host: "another.test".into(),
                 block: true,
@@ -397,7 +403,7 @@ mod tests {
             Ok(())
         });
         host.session.until = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 600;
-        for _ in 0..7 {
+        for _ in 0..8 {
             tokio::time::timeout(Duration::from_secs(12), pipe.connect()).await??;
             serve_request(&mut host, &mut pipe).await?;
             pipe.disconnect()?;
@@ -407,6 +413,13 @@ mod tests {
         assert!(reopened.initialized);
         assert_eq!(reopened.store.read()?.len(), 2);
         Ok(())
+    }
+    #[test]
+    fn zero_duration_session_can_stop_immediately() -> Result<()> {
+        let session = Session::default().start(18765, 0, 100)?;
+        assert_eq!(session.port, Some(18765));
+        assert_eq!(session.minutes(100), 0);
+        session.allow_release(100)
     }
     #[test]
     fn restart_preserves_deadline_and_start_cannot_shorten_it() -> Result<()> {

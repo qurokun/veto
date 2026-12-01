@@ -41,6 +41,8 @@ enum Reply {
     Status {
         port: Option<u16>,
         locked_minutes: u64,
+        #[serde(default)]
+        locked_seconds: Option<u64>,
     },
     Error(String),
 }
@@ -179,13 +181,14 @@ pub fn update(name: &str, block: bool) -> Result<String> {
     }
     crate::policy::Store::open(&crate::data_dir()?)?.update(name, block)
 }
-fn status(pid: u32) -> Result<(Option<u16>, u64)> {
+fn status(pid: u32) -> Result<(Option<u16>, u64, Option<u64>)> {
     if let Reply::Status {
         port,
         locked_minutes,
+        locked_seconds,
     } = request(pid, &Command::Status)?
     {
-        return Ok((port, locked_minutes));
+        return Ok((port, locked_minutes, locked_seconds));
     }
     bail!("invalid service status")
 }
@@ -199,23 +202,27 @@ pub fn guard_active() -> Result<bool> {
     })
 }
 pub fn state() -> Result<State> {
+    Ok(state_with_lock_seconds()?.0)
+}
+/// Older services only report whole minutes for a timed session.
+pub fn state_with_lock_seconds() -> Result<(State, Option<u64>)> {
     let dir = crate::data_dir()?;
     if let Some(pid) = profile_service()?
-        && let (Some(port), mins) = status(pid)?
+        && let (Some(port), mins, seconds) = status(pid)?
     {
         if !crate::routing::routed(&endpoint(port).to_string())? {
-            return Ok(State::Incomplete);
+            return Ok((State::Incomplete, None));
         }
         return Ok(if mins > 0 {
-            State::Locked(mins)
+            (State::Locked(mins), seconds)
         } else {
-            State::Running
+            (State::Running, None)
         });
     }
     Ok(if crate::routing::has_backup(&dir)? {
-        State::Incomplete
+        (State::Incomplete, None)
     } else {
-        State::Stopped
+        (State::Stopped, None)
     })
 }
 fn lock_client() -> Result<fs::File> {
@@ -240,7 +247,7 @@ pub fn start(minutes: u32) -> Result<()> {
     let addr = crate::endpoint()?;
     let pid = profile_service()?
         .context("Install the Veto proxy service with install.ps1 and use the default profile.")?;
-    let (active, _) = status(pid)?;
+    let (active, ..) = status(pid)?;
     ensure!(
         active.is_none_or(|port| port == addr.port()),
         "stop the active port before changing ports"
@@ -273,7 +280,7 @@ pub fn stop() -> Result<()> {
     let dir = crate::data_dir()?;
     let mut addr = crate::endpoint()?;
     if let Some(pid) = profile_service()? {
-        if let (Some(port), _) = status(pid)? {
+        if let (Some(port), ..) = status(pid)? {
             addr = endpoint(port);
         }
         request(pid, &Command::Stop)?;
