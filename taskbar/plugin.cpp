@@ -113,6 +113,66 @@ struct TimerFont {
 
 class Badge final : public IPluginItem {
     mutable HANDLE popup = nullptr;
+    HANDLE standby = nullptr;
+    HANDLE request_pipe = nullptr;
+    ULONGLONG retry_after = 0;
+
+    void release_standby() {
+        if (request_pipe) CloseHandle(request_pipe);
+        if (standby) CloseHandle(standby);
+        request_pipe = nullptr;
+        standby = nullptr;
+    }
+
+    void prepare_standby() {
+        if (!host) return;
+        if (popup && WaitForSingleObject(popup, 0) != WAIT_TIMEOUT) {
+            CloseHandle(popup);
+            popup = nullptr;
+        }
+        if (popup) return;
+        if (standby && WaitForSingleObject(standby, 0) == WAIT_TIMEOUT) return;
+        release_standby();
+        if (GetTickCount64() < retry_after) return;
+        retry_after = GetTickCount64() + 3000;
+        wchar_t module[32768];
+        DWORD length = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), module, ARRAYSIZE(module));
+        if (!length || length == ARRAYSIZE(module)) return;
+        auto exe = std::filesystem::path(module).parent_path().parent_path() / L"veto.exe";
+        auto command = L"\"" + exe.wstring() + L"\" __standby " +
+                       std::to_wstring(reinterpret_cast<UINT_PTR>(host));
+
+        // Only the read end goes to the UI process. Closing the write end also
+        // wakes an unused standby when the taskbar widget exits.
+        SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+        HANDLE input{};
+        if (!CreatePipe(&input, &request_pipe, &security, 0)) return;
+        SIZE_T bytes = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+        auto attrs = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(HeapAlloc(GetProcessHeap(), 0, bytes));
+        if (attrs && InitializeProcThreadAttributeList(attrs, 1, 0, &bytes)) {
+            if (SetHandleInformation(request_pipe, HANDLE_FLAG_INHERIT, 0) &&
+                UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                          &input, sizeof(input), nullptr, nullptr)) {
+                STARTUPINFOEXW start{};
+                start.StartupInfo.cb = sizeof(start);
+                start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                start.StartupInfo.hStdInput = input;
+                start.lpAttributeList = attrs;
+                PROCESS_INFORMATION process{};
+                if (CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                                   nullptr, &start.StartupInfo, &process)) {
+                    standby = process.hProcess;
+                    CloseHandle(process.hThread);
+                }
+            }
+            DeleteProcThreadAttributeList(attrs);
+        }
+        if (attrs) HeapFree(GetProcessHeap(), 0, attrs);
+        CloseHandle(input);
+        if (!standby) release_standby();
+    }
     UINT_PTR hover_timer() const { return reinterpret_cast<UINT_PTR>(this); }
     ULONG_PTR graphics_token = 0;
     IStream* art_stream = nullptr;
@@ -131,7 +191,7 @@ class Badge final : public IPluginItem {
 
     static LRESULT CALLBACK on_host_event(HWND window, UINT msg, WPARAM wp, LPARAM lp,
                                           UINT_PTR id, DWORD_PTR data) {
-        auto& badge = *reinterpret_cast<const Badge*>(data);
+        auto& badge = *reinterpret_cast<Badge*>(data);
         if (open_panel_message && msg == open_panel_message) {
             badge.show_panel(window, false);
             return 0;
@@ -164,7 +224,7 @@ class Badge final : public IPluginItem {
                 if (!badge.hovered) {
                     TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window, 0};
                     badge.hovered = TrackMouseEvent(&track) != FALSE;
-                    SetTimer(window, badge.hover_timer(), 150, nullptr);
+                    SetTimer(window, badge.hover_timer(), 20, nullptr);
                     InvalidateRect(window, nullptr, FALSE);
                 }
                 break;
@@ -184,6 +244,7 @@ class Badge final : public IPluginItem {
                 InvalidateRect(window, nullptr, FALSE);
                 break;
             case WM_NCDESTROY:
+                badge.release_standby();
                 KillTimer(window, badge.hover_timer());
                 RemovePropW(window, open_request);
                 if (badge.surface) DestroyWindow(badge.surface);
@@ -253,16 +314,15 @@ class Badge final : public IPluginItem {
             auto* pixels = static_cast<DWORD*>(bits);
             const float edge = dpi / 96.f;
             const float radius = std::min({4 * edge, w * .5f, height * .5f});
-            const float fill = dark ? 16.f : 128.f;
-            const float upper = dark ? 18.f : 5.f;
-            const float lower = dark ? 35.f : 15.f;
+            const int top_edge = MulDiv(1, dpi, 96);
             for (int row = 0; row < height; ++row) {
                 auto* line = pixels + row * w;
                 const bool has_badge = row >= start && row < end;
                 const DWORD key = has_badge ? (line[0] & 0xffffff) : 0;
                 const float dy = std::abs(row + .5f - height * .5f) - (height * .5f - radius);
                 const float bottom = std::clamp(row + 1.f - (height - edge), 0.f, 1.f);
-                const float stroke = upper + bottom * lower * (1.f - upper / 255.f);
+                const float stroke = 5.f + bottom * 15.f * (1.f - 5.f / 255.f);
+                const float dark_fill = row < top_edge ? 26.f : 15.f;
                 for (int col = 0; col < w; ++col) {
                     if (has_badge && (line[col] & 0xffffff) != key) {
                         line[col] = 0;
@@ -272,10 +332,15 @@ class Badge final : public IPluginItem {
                     const float dist = std::hypot(std::max(dx, 0.f), std::max(dy, 0.f))
                                      + std::min(std::max(dx, dy), 0.f) - radius;
                     const float outer = std::clamp(.5f - dist, 0.f, 1.f);
+                    if (dark) {
+                        const DWORD white = static_cast<DWORD>(std::lround(dark_fill * outer));
+                        line[col] = white * 0x01010101u;
+                        continue;
+                    }
                     const float inner = std::clamp(.5f - dist - edge, 0.f, 1.f);
-                    const float face = fill * inner;
+                    const float face = 128.f * inner;
                     const DWORD alpha = static_cast<DWORD>(std::lround(face + stroke * (outer - inner)));
-                    const DWORD white = dark ? alpha : static_cast<DWORD>(std::lround(face));
+                    const DWORD white = static_cast<DWORD>(std::lround(face));
                     line[col] = (alpha << 24) | (white * 0x010101);
                 }
             }
@@ -309,6 +374,11 @@ class Badge final : public IPluginItem {
         if (!dpi || !GetClientRect(parent, &bar)) return;
         const int height = std::min<int>(MulDiv(40, dpi, 96), bar.bottom);
         if (height <= 0) return;
+        // Leave a visible gap when this dark highlight and the chevron are both lit.
+        const int inset = dark ? MulDiv(2, dpi, 96) : 0;
+        x += inset;
+        w -= 2 * inset;
+        if (w <= 0) return;
         POINT origin{x, y + (h-height)/2};
         ClientToScreen(host, &origin);
         RECT desired{origin.x, origin.y, origin.x+w, origin.y+height};
@@ -365,6 +435,7 @@ public:
         if (art_stream) shields.reset(Gdiplus::Bitmap::FromStream(art_stream));
     }
     ~Badge() {
+        release_standby();
         shields.reset();
         if (art_stream) art_stream->Release();
         if (surface) DestroyWindow(surface);
@@ -401,6 +472,7 @@ public:
     }
 
     void DrawItem(void* context, int x, int y, int w, int h, bool dark) override {
+        prepare_standby();
         HDC dc = static_cast<HDC>(context);
         int saved = SaveDC(dc);
         if (!saved) return;
@@ -483,7 +555,7 @@ private:
     static HANDLE find_existing_popup(const std::filesystem::path& exe) {
         HWND window = nullptr;
         while ((window = FindWindowExW(nullptr, window, L"Zed::Window", nullptr))) {
-            if (!(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) ||
+            if (!IsWindowVisible(window) || !(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) ||
                 GetWindowTextLengthW(window) != 0) continue;
             DWORD pid = 0;
             GetWindowThreadProcessId(window, &pid);
@@ -499,7 +571,7 @@ private:
         return nullptr;
     }
 
-    int show_panel(HWND badge, bool from_hover) const {
+    int show_panel(HWND badge, bool from_hover) {
         wchar_t module[32768];
         DWORD length = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), module, ARRAYSIZE(module));
         if (!length || length == ARRAYSIZE(module)) return 0;
@@ -534,6 +606,19 @@ private:
                                   work.left, work.right - width);
         const long y = std::clamp(std::min(rect.top, work.bottom) - scale(8) - height,
                                   work.top, work.bottom - height);
+        if (standby) {
+            LONG bounds[]{x, y, width, height};
+            DWORD written{};
+            if (WriteFile(request_pipe, bounds, sizeof(bounds), &written, nullptr) && written == sizeof(bounds)) {
+                retry_after = 0;
+                popup = standby;
+                standby = nullptr;
+                release_standby();
+                if (!from_hover) AllowSetForegroundWindow(GetProcessId(popup));
+                return 1;
+            }
+            release_standby();
+        }
         auto command = L"\"" + exe.wstring() + L"\" __popup " + std::to_wstring(x) + L" " +
             std::to_wstring(y) + L" " + std::to_wstring(width) + L" " + std::to_wstring(height) +
             L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(badge));

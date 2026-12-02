@@ -296,9 +296,10 @@ struct Panel {
     shields: Arc<Image>,
     glass: Option<Rc<glass::Backdrop>>,
     has_backdrop: bool,
+    awaiting_request: bool,
     list_scroll: ScrollHandle,
     thumb_grab: Rc<Cell<Option<Pixels>>>,
-    popup_slide: Option<PopupSlide>,
+    popup: Option<Popup>,
     window_height_reduction: Option<Pixels>,
     input: DomainField,
     focus: FocusHandle,
@@ -345,7 +346,7 @@ impl Panel {
             }
         }
     }
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(awaiting_request: bool, cx: &mut Context<Self>) -> Self {
         let mut panel = Self {
             shields: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
@@ -353,9 +354,10 @@ impl Panel {
             )),
             glass: None,
             has_backdrop: false,
+            awaiting_request,
             list_scroll: ScrollHandle::new(),
             thumb_grab: Rc::default(),
-            popup_slide: None,
+            popup: None,
             window_height_reduction: None,
             input: DomainField::default(),
             focus: cx.focus_handle(),
@@ -380,7 +382,7 @@ impl Panel {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 if view
                     .update(cx, |view, cx| {
-                        if view.pending.is_none() {
+                        if !view.awaiting_request && view.pending.is_none() {
                             view.refresh(cx);
                         }
                     })
@@ -1241,7 +1243,7 @@ impl Render for Panel {
         let blocking = matches!(self.state, State::Running | State::Locked(_));
         let locked = matches!(self.state, State::Locked(_));
         let expanded = (self.show_sites && !self.rules.is_empty()) || self.error.is_some();
-        if let Some(slide) = &mut self.popup_slide {
+        if let Some(slide) = &mut self.popup {
             slide.resize_to_content(expanded, locked, window, cx);
         } else if !window.is_maximized()
             && !window.is_fullscreen()
@@ -1637,17 +1639,35 @@ impl Render for Panel {
             })
     }
 }
-struct PopupSlide {
+fn set_opacity(hwnd: windows_sys::Win32::Foundation::HWND, alpha: u8) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if style & WS_EX_LAYERED as isize == 0 {
+            if alpha == 255 {
+                return;
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as isize);
+        }
+        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        if alpha == 255 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED as isize));
+        }
+    }
+}
+
+struct Popup {
     hwnd: windows_sys::Win32::Foundation::HWND,
-    x: i32,
     full: [i32; 4],
     target_height: i32,
-    distance: i32,
+    motion: bool,
+    alpha: u8,
+    fade: Option<Task<()>>,
     closing: bool,
     task: Option<Task<()>>,
 }
 
-impl PopupSlide {
+impl Popup {
     fn height(available: i32, expanded: bool, locked: bool, scale: f32, window: &Window) -> i32 {
         let trim = if locked {
             f32::from(session_row_height(window)) * scale
@@ -1676,12 +1696,7 @@ impl PopupSlide {
             return None;
         };
         let hwnd = handle.hwnd.get() as _;
-        let distance = if animations_enabled() {
-            let dips = if anchor.is_some() { 8 } else { 28 };
-            (dips * unsafe { GetDpiForWindow(hwnd) } as i32 + 48) / 96
-        } else {
-            0
-        };
+        let motion = animations_enabled();
         let full = [x, y, w, h];
         let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.;
         let target_height = Self::height(h, false, locked, scale, window);
@@ -1691,34 +1706,46 @@ impl PopupSlide {
             full,
             target_height,
             hwnd,
-            x,
-            distance,
+            motion,
+            alpha: if motion { 1 } else { 255 },
+            fade: None,
             closing: false,
             task: None,
         };
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                x,
-                y + distance,
-                w,
-                h,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE,
-            );
-            if anchor.is_none() {
-                SetForegroundWindow(hwnd);
+        // Resizing sends WM_SIZE synchronously. Let GPUI finish creating the
+        // window first so its initial layout uses the actual client area.
+        slide.task = Some(cx.spawn_in(window, async move |view, cx| {
+            if motion {
+                set_opacity(hwnd, 1);
             }
-        }
-        if distance > 0 {
-            slide.animate(y + distance, y, window, cx, None);
-        }
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    popup_z_order(anchor),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
+                if anchor.is_none() {
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            if motion {
+                let _ = view.update_in(cx, |panel, window, cx| {
+                    if let Some(slide) = &mut panel.popup {
+                        slide.animate(window, cx, None);
+                    }
+                });
+            }
+        }));
         if let Some(anchor) = anchor {
             cx.spawn_in(window, async move |view, cx| {
                 let mut outside = None;
                 loop {
                     cx.background_executor()
-                        .timer(Duration::from_millis(50))
+                        .timer(Duration::from_millis(20))
                         .await;
                     if view
                         .update_in(cx, |panel, window, cx| {
@@ -1728,7 +1755,7 @@ impl PopupSlide {
                             {
                                 outside = None;
                             } else if outside.get_or_insert_with(Instant::now).elapsed()
-                                >= Duration::from_millis(300)
+                                >= leave_delay(anchor as _, y + h)
                             {
                                 panel.dismiss_popup(window, cx, Some(anchor));
                             }
@@ -1764,7 +1791,7 @@ impl PopupSlide {
         }
         let bottom = y + full_height;
         let from = rect.bottom - rect.top;
-        let motion = self.distance > 0 && from != target;
+        let motion = self.motion && from != target;
         self.target_height = target;
         // SetWindowPos delivers resize messages synchronously. Run it between
         // GPUI updates so the resize callback can update the viewport and layout.
@@ -1806,35 +1833,20 @@ impl PopupSlide {
             }
         }));
     }
-    fn animate(
-        &mut self,
-        from: i32,
-        to: i32,
-        window: &Window,
-        cx: &Context<Panel>,
-        hover_close: Option<usize>,
-    ) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::*;
-        let (hwnd, x, closing) = (self.hwnd, self.x, self.closing);
+    fn animate(&mut self, window: &Window, cx: &Context<Panel>, hover_close: Option<usize>) {
+        let (hwnd, closing) = (self.hwnd, self.closing);
+        let from = self.alpha as f32;
+        let to = if closing { 0. } else { 255. };
         let bottom = self.full[1] + self.full[3];
-        self.task = Some(cx.spawn_in(window, async move |view, cx| {
+        self.fade = Some(cx.spawn_in(window, async move |view, cx| {
             let start = Instant::now();
-            let duration = if closing { 0.13 } else { 0.19 };
+            let duration = if closing { 0.05 } else { 0.08 };
             loop {
                 if hover_close.is_some_and(|anchor| popup_hovered(hwnd, anchor, bottom)) {
                     let _ = view.update_in(cx, |panel, window, cx| {
-                        if let Some(slide) = &mut panel.popup_slide {
-                            let mut rect = windows_sys::Win32::Foundation::RECT::default();
-                            if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
-                                slide.closing = false;
-                                slide.animate(
-                                    rect.top,
-                                    bottom - (rect.bottom - rect.top),
-                                    window,
-                                    cx,
-                                    None,
-                                );
-                            }
+                        if let Some(slide) = &mut panel.popup {
+                            slide.closing = false;
+                            slide.animate(window, cx, None);
                         }
                     });
                     break;
@@ -1845,20 +1857,13 @@ impl PopupSlide {
                 } else {
                     1. - (1. - t).powi(3)
                 };
-                let y = from + ((to - from) as f32 * eased).round() as i32;
-                if cx
-                    .update(|window, _| {
-                        unsafe {
-                            SetWindowPos(
-                                hwnd,
-                                std::ptr::null_mut(),
-                                x,
-                                y,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            )
-                        };
+                let alpha = (from + (to - from) * eased).round() as u8;
+                if view
+                    .update_in(cx, |panel, window, _| {
+                        if let Some(popup) = &mut panel.popup {
+                            set_opacity(hwnd, alpha);
+                            popup.alpha = alpha;
+                        }
                         if closing && t >= 1. {
                             window.remove_window();
                         }
@@ -1883,8 +1888,7 @@ impl Panel {
         cx: &Context<Self>,
         hover_close: Option<usize>,
     ) {
-        use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
-        let Some(slide) = &mut self.popup_slide else {
+        let Some(slide) = &mut self.popup else {
             window.remove_window();
             return;
         };
@@ -1892,13 +1896,34 @@ impl Panel {
             return;
         }
         slide.closing = true;
-        let mut rect = RECT::default();
-        if slide.distance == 0 || unsafe { GetWindowRect(slide.hwnd, &mut rect) } == 0 {
+        if !slide.motion {
             window.remove_window();
         } else {
-            slide.animate(rect.top, rect.top + slide.distance, window, cx, hover_close);
+            slide.animate(window, cx, hover_close);
         }
     }
+}
+
+fn leave_delay(anchor: windows_sys::Win32::Foundation::HWND, panel_bottom: i32) -> Duration {
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+    };
+    let mut badge = RECT::default();
+    let mut pointer = POINT::default();
+    unsafe {
+        let inset = (8 * GetDpiForWindow(anchor).max(96) / 96) as i32;
+        if GetWindowRect(anchor, &mut badge) != 0
+            && GetCursorPos(&mut pointer) != 0
+            && pointer.x >= badge.left - inset
+            && pointer.x < badge.right + inset
+            && pointer.y >= panel_bottom - inset
+            && pointer.y < badge.top + inset
+        {
+            return Duration::from_millis(200);
+        }
+    }
+    Duration::from_millis(20)
 }
 
 fn popup_hovered(hwnd: windows_sys::Win32::Foundation::HWND, anchor: usize, bottom: i32) -> bool {
@@ -1937,34 +1962,67 @@ fn popup_hovered(hwnd: windows_sys::Win32::Foundation::HWND, anchor: usize, bott
     }
 }
 
-fn apply_backdrop(window: &Window, popup: bool) -> bool {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Graphics::Dwm::{
-        DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
-        DwmSetWindowAttribute,
+fn popup_z_order(anchor: Option<usize>) -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::{
+        Win32::{System::Registry::*, UI::WindowsAndMessaging::*},
+        w,
     };
-    use windows_sys::Win32::UI::Controls::MARGINS;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    let Some(anchor) = anchor else {
+        return HWND_TOPMOST;
     };
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return false;
+    unsafe {
+        let bar = GetAncestor(anchor as _, GA_PARENT);
+        let mut light = 1u32;
+        let mut bytes = size_of_val(&light) as u32;
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut light).cast(),
+            &mut bytes,
+        );
+        // Place the flyout behind the dark taskbar so its shadow misses the badge.
+        if light == 0
+            && !bar.is_null()
+            && GetWindowLongPtrW(bar, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0
+        {
+            bar
+        } else {
+            HWND_TOPMOST
+        }
+    }
+}
+
+fn prepare_window(window: &Window, popup: bool, anchor: Option<usize>) {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let Some(hwnd) = native_window(window) else {
+        return;
     };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return false;
-    };
-    let material = if popup {
-        DWMSBT_TRANSIENTWINDOW
-    } else {
-        DWMSBT_MAINWINDOW
-    };
-    let hwnd = handle.hwnd.get() as _;
-    // Let Windows finish showing the window before assigning its persistent z-order.
+    if popup {
+        unsafe {
+            let disable = 1i32;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                (&raw const disable).cast(),
+                size_of_val(&disable) as u32,
+            );
+            let corner = DWMWCP_ROUND;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&raw const corner).cast(),
+                size_of_val(&corner) as u32,
+            );
+        }
+    }
     window.on_next_frame(move |_, _| unsafe {
         SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            popup_z_order(anchor),
             0,
             0,
             0,
@@ -1972,41 +2030,102 @@ fn apply_backdrop(window: &Window, popup: bool) -> bool {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     });
+}
+
+fn native_window(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+    else {
+        return None;
+    };
+    Some(handle.hwnd.get() as _)
+}
+
+fn apply_backdrop(window: &Window, popup: bool) -> bool {
+    use windows_sys::Win32::{Graphics::Dwm::*, UI::Controls::MARGINS};
+    let Some(hwnd) = native_window(window) else {
+        return false;
+    };
+    let material = if popup {
+        DWMSBT_TRANSIENTWINDOW
+    } else {
+        DWMSBT_MAINWINDOW
+    };
+    let frame = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
     unsafe {
-        if popup {
-            DwmSetWindowAttribute(
+        DwmExtendFrameIntoClientArea(hwnd, &frame) >= 0
+            && DwmSetWindowAttribute(
                 hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                (&DWMWCP_ROUND as *const i32).cast(),
-                size_of::<i32>() as u32,
-            );
-        }
-        let frame = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        if DwmExtendFrameIntoClientArea(hwnd, &frame) < 0 {
-            return false;
-        }
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE as u32,
-            (&material as *const i32).cast(),
-            size_of_val(&material) as u32,
-        ) >= 0
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                (&raw const material).cast(),
+                size_of_val(&material) as u32,
+            ) >= 0
+    }
+}
+
+impl Panel {
+    fn show_popup(
+        &mut self,
+        rect: [i32; 4],
+        anchor: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.has_backdrop = true;
+        // Acrylic can show a gray surface until the first GPU frame arrives.
+        let panel_view = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = panel_view.update(cx, |_, cx| {
+                cx.spawn_in(window, async |view, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(190))
+                        .await;
+                    let _ = view.update_in(cx, |panel, window, cx| {
+                        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+                        panel.has_backdrop = apply_backdrop(window, true);
+                        if !panel.has_backdrop {
+                            panel.glass = None;
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            });
+        });
+        self.popup = Popup::open(
+            rect,
+            anchor,
+            matches!(self.state, State::Locked(_)),
+            window,
+            cx,
+        );
     }
 }
 
 pub fn run(popup: Option<[i32; 4]>, anchor: Option<usize>) {
-    if popup.is_some() {
+    let is_popup = popup.is_some() || anchor.is_some();
+    if is_popup {
         use windows_sys::Win32::UI::HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
         };
         // The taskbar supplies screen pixels, including on scaled displays.
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     }
+    // Sample the desktop in parallel with graphics initialization, before the window is shown.
+    let glass = popup.and_then(|rect| {
+        std::thread::Builder::new()
+            .spawn(move || {
+                use windows_sys::Win32::UI::HiDpi::*;
+                unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+                glass::backdrop(rect)
+            })
+            .ok()
+    });
     Application::new().run(move |cx| {
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -2018,20 +2137,23 @@ pub fn run(popup: Option<[i32; 4]>, anchor: Option<usize>) {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                show: popup.is_none(),
+                window_background: if is_popup {
+                    WindowBackgroundAppearance::Transparent
+                } else {
+                    Default::default()
+                },
+                show: !is_popup,
                 focus: anchor.is_none(),
-                kind: if popup.is_some() {
+                kind: if is_popup {
                     WindowKind::PopUp
                 } else {
                     WindowKind::Normal
                 },
-                window_min_size: popup
-                    .is_none()
-                    .then(|| size(px(366.), px(WINDOW_MIN_HEIGHT))),
-                is_movable: popup.is_none(),
-                is_resizable: popup.is_none(),
-                is_minimizable: popup.is_none(),
-                titlebar: popup.is_none().then(|| TitlebarOptions {
+                window_min_size: (!is_popup).then(|| size(px(366.), px(WINDOW_MIN_HEIGHT))),
+                is_movable: !is_popup,
+                is_resizable: !is_popup,
+                is_minimizable: !is_popup,
+                titlebar: (!is_popup).then(|| TitlebarOptions {
                     title: Some("veto".into()),
                     ..Default::default()
                 }),
@@ -2040,25 +2162,61 @@ pub fn run(popup: Option<[i32; 4]>, anchor: Option<usize>) {
             move |window, cx| {
                 window.set_rem_size(px(15.));
                 let panel = cx.new(|cx| {
-                    let mut panel = Panel::new(cx);
+                    let mut panel = Panel::new(popup.is_none() && anchor.is_some(), cx);
                     cx.on_focus(&panel.focus, window, Panel::reset_caret)
                         .detach();
                     cx.on_blur(&panel.focus, window, Panel::reset_caret)
                         .detach();
                     cx.observe_window_activation(window, Panel::reset_caret)
                         .detach();
-                    panel.has_backdrop = apply_backdrop(window, popup.is_some());
+                    prepare_window(window, is_popup, anchor);
                     if let Some(rect) = popup {
-                        if panel.has_backdrop {
-                            panel.glass = glass::backdrop(rect);
-                        }
-                        panel.popup_slide = PopupSlide::open(
-                            rect,
-                            anchor,
-                            matches!(panel.state, State::Locked(_)),
-                            window,
-                            cx,
-                        );
+                        panel.glass = glass
+                            .and_then(|task| task.join().ok().flatten())
+                            .map(Rc::new);
+                        panel.show_popup(rect, anchor, window, cx);
+                    } else if anchor.is_some() {
+                        cx.spawn_in(window, async move |view, cx| {
+                            let request = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    use std::io::Read;
+                                    use windows_sys::Win32::UI::HiDpi::*;
+                                    let mut bytes = [0u8; 16];
+                                    std::io::stdin().read_exact(&mut bytes).ok()?;
+                                    let rect: [i32; 4] = std::array::from_fn(|i| {
+                                        i32::from_le_bytes(
+                                            bytes[i * 4..i * 4 + 4].try_into().unwrap(),
+                                        )
+                                    });
+                                    if rect[2] <= 0 || rect[3] <= 0 {
+                                        return None;
+                                    }
+                                    let previous = unsafe {
+                                        SetThreadDpiAwarenessContext(
+                                            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                                        )
+                                    };
+                                    let glass = glass::backdrop(rect);
+                                    unsafe { SetThreadDpiAwarenessContext(previous) };
+                                    Some((rect, glass))
+                                })
+                                .await;
+                            let _ = view.update_in(cx, |panel, window, cx| {
+                                if let Some((rect, glass)) = request {
+                                    panel.awaiting_request = false;
+                                    panel.glass = glass.map(Rc::new);
+                                    panel.refresh(cx);
+                                    panel.show_popup(rect, anchor, window, cx);
+                                    cx.notify();
+                                } else {
+                                    window.remove_window();
+                                }
+                            });
+                        })
+                        .detach();
+                    } else {
+                        panel.has_backdrop = apply_backdrop(window, false);
                     }
                     cx.observe_window_appearance(window, |_, _, cx| {
                         cx.notify();
@@ -2076,7 +2234,7 @@ pub fn run(popup: Option<[i32; 4]>, anchor: Option<usize>) {
                             return false;
                         }
                         view.countdown = None;
-                        if popup.is_some() {
+                        if is_popup {
                             view.dismiss_popup(window, cx, None);
                             false
                         } else {

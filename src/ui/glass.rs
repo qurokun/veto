@@ -40,7 +40,7 @@ fn effects_enabled() -> bool {
 
 // Take a low-resolution optical sample before showing the flyout. No desktop
 // pixels are written to disk. DWM supplies the live backdrop beneath the wash.
-pub(super) fn backdrop([x, y, w, h]: [i32; 4]) -> Option<std::rc::Rc<Backdrop>> {
+pub(super) fn backdrop([x, y, w, h]: [i32; 4]) -> Option<Backdrop> {
     if !effects_enabled() || !(48..=4096).contains(&w) || !(48..=4096).contains(&h) {
         return None;
     }
@@ -89,13 +89,11 @@ pub(super) fn backdrop([x, y, w, h]: [i32; 4]) -> Option<std::rc::Rc<Backdrop>> 
             DeleteDC(mem);
         }
         ReleaseDC(ptr::null_mut(), dc);
-        source.map(|source| {
-            std::rc::Rc::new(Backdrop {
-                height: h,
-                face: Arc::new(RenderImage::new([Frame::new(refract(&source))])),
-                source,
-                control: Default::default(),
-            })
+        source.map(|source| Backdrop {
+            height: h,
+            face: Arc::new(RenderImage::new([Frame::new(refract(&source))])),
+            source,
+            control: Default::default(),
         })
     }
 }

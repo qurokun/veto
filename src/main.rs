@@ -44,6 +44,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
     #[cfg(windows)]
+    if let ["__standby", anchor] = args.as_slice() {
+        ui::run(None, Some(anchor.parse()?));
+        return Ok(());
+    }
+    #[cfg(windows)]
     if let ["__popup", x, y, width, height, tail @ ..] = args.as_slice() {
         let anchor = match tail {
             [] => None,
