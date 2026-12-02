@@ -1664,6 +1664,7 @@ impl PopupSlide {
 
     fn open(
         [x, y, w, h]: [i32; 4],
+        anchor: Option<usize>,
         locked: bool,
         window: &Window,
         cx: &Context<Panel>,
@@ -1676,7 +1677,8 @@ impl PopupSlide {
         };
         let hwnd = handle.hwnd.get() as _;
         let distance = if animations_enabled() {
-            (28 * unsafe { GetDpiForWindow(hwnd) } as i32 + 48) / 96
+            let dips = if anchor.is_some() { 8 } else { 28 };
+            (dips * unsafe { GetDpiForWindow(hwnd) } as i32 + 48) / 96
         } else {
             0
         };
@@ -1704,10 +1706,40 @@ impl PopupSlide {
                 h,
                 SWP_SHOWWINDOW | SWP_NOACTIVATE,
             );
-            SetForegroundWindow(hwnd);
+            if anchor.is_none() {
+                SetForegroundWindow(hwnd);
+            }
         }
         if distance > 0 {
-            slide.animate(y + distance, y, window, cx);
+            slide.animate(y + distance, y, window, cx, None);
+        }
+        if let Some(anchor) = anchor {
+            cx.spawn_in(window, async move |view, cx| {
+                let mut outside = None;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    if view
+                        .update_in(cx, |panel, window, cx| {
+                            if panel.pending.is_some()
+                                || panel.countdown.is_some()
+                                || popup_hovered(hwnd, anchor, y + h)
+                            {
+                                outside = None;
+                            } else if outside.get_or_insert_with(Instant::now).elapsed()
+                                >= Duration::from_millis(300)
+                            {
+                                panel.dismiss_popup(window, cx, Some(anchor));
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
         Some(slide)
     }
@@ -1774,13 +1806,39 @@ impl PopupSlide {
             }
         }));
     }
-    fn animate(&mut self, from: i32, to: i32, window: &Window, cx: &Context<Panel>) {
+    fn animate(
+        &mut self,
+        from: i32,
+        to: i32,
+        window: &Window,
+        cx: &Context<Panel>,
+        hover_close: Option<usize>,
+    ) {
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         let (hwnd, x, closing) = (self.hwnd, self.x, self.closing);
-        self.task = Some(cx.spawn_in(window, async move |_, cx| {
+        let bottom = self.full[1] + self.full[3];
+        self.task = Some(cx.spawn_in(window, async move |view, cx| {
             let start = Instant::now();
             let duration = if closing { 0.13 } else { 0.19 };
             loop {
+                if hover_close.is_some_and(|anchor| popup_hovered(hwnd, anchor, bottom)) {
+                    let _ = view.update_in(cx, |panel, window, cx| {
+                        if let Some(slide) = &mut panel.popup_slide {
+                            let mut rect = windows_sys::Win32::Foundation::RECT::default();
+                            if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+                                slide.closing = false;
+                                slide.animate(
+                                    rect.top,
+                                    bottom - (rect.bottom - rect.top),
+                                    window,
+                                    cx,
+                                    None,
+                                );
+                            }
+                        }
+                    });
+                    break;
+                }
                 let t = (start.elapsed().as_secs_f32() / duration).min(1.);
                 let eased = if closing {
                     t * t
@@ -1819,7 +1877,12 @@ impl PopupSlide {
 }
 
 impl Panel {
-    fn dismiss_popup(&mut self, window: &mut Window, cx: &Context<Self>) {
+    fn dismiss_popup(
+        &mut self,
+        window: &mut Window,
+        cx: &Context<Self>,
+        hover_close: Option<usize>,
+    ) {
         use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
         let Some(slide) = &mut self.popup_slide else {
             window.remove_window();
@@ -1833,8 +1896,44 @@ impl Panel {
         if slide.distance == 0 || unsafe { GetWindowRect(slide.hwnd, &mut rect) } == 0 {
             window.remove_window();
         } else {
-            slide.animate(rect.top, rect.top + slide.distance, window, cx);
+            slide.animate(rect.top, rect.top + slide.distance, window, cx, hover_close);
         }
+    }
+}
+
+fn popup_hovered(hwnd: windows_sys::Win32::Foundation::HWND, anchor: usize, bottom: i32) -> bool {
+    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
+    let badge = anchor as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        let mut pos = POINT::default();
+        if GetCursorPos(&mut pos) == 0 {
+            return false;
+        }
+        let under = WindowFromPoint(pos);
+        if under == badge || IsChild(badge, under) != 0 {
+            return true;
+        }
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(
+            GetWindowThreadProcessId(hwnd, std::ptr::null_mut()),
+            &mut gui,
+        ) != 0
+            && (!gui.hwndCapture.is_null() || !gui.hwndMenuOwner.is_null())
+        {
+            return true;
+        }
+        if GetGUIThreadInfo(
+            GetWindowThreadProcessId(badge, std::ptr::null_mut()),
+            &mut gui,
+        ) != 0
+            && gui.hwndMenuOwner == badge
+        {
+            return true;
+        }
+        pos.y < bottom && GetAncestor(under, GA_ROOTOWNER) == hwnd
     }
 }
 
@@ -1900,7 +1999,7 @@ fn apply_backdrop(window: &Window, popup: bool) -> bool {
     }
 }
 
-pub fn run(popup: Option<[i32; 4]>) {
+pub fn run(popup: Option<[i32; 4]>, anchor: Option<usize>) {
     if popup.is_some() {
         use windows_sys::Win32::UI::HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
@@ -1920,6 +2019,7 @@ pub fn run(popup: Option<[i32; 4]>) {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 show: popup.is_none(),
+                focus: anchor.is_none(),
                 kind: if popup.is_some() {
                     WindowKind::PopUp
                 } else {
@@ -1954,6 +2054,7 @@ pub fn run(popup: Option<[i32; 4]>) {
                         }
                         panel.popup_slide = PopupSlide::open(
                             rect,
+                            anchor,
                             matches!(panel.state, State::Locked(_)),
                             window,
                             cx,
@@ -1976,7 +2077,7 @@ pub fn run(popup: Option<[i32; 4]>) {
                         }
                         view.countdown = None;
                         if popup.is_some() {
-                            view.dismiss_popup(window, cx);
+                            view.dismiss_popup(window, cx, None);
                             false
                         } else {
                             true
@@ -1987,7 +2088,9 @@ pub fn run(popup: Option<[i32; 4]>) {
             },
         )
         .expect("open veto window");
-        cx.activate(true);
+        if anchor.is_none() {
+            cx.activate(true);
+        }
     });
 }
 

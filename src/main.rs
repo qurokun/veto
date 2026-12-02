@@ -40,15 +40,20 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if matches!(args.as_slice(), [] | ["ui"]) {
         unsafe { windows_sys::Win32::System::Console::FreeConsole() };
-        ui::run(None);
+        ui::run(None, None);
         return Ok(());
     }
     #[cfg(windows)]
-    if let ["__popup", x, y, width, height] = args.as_slice() {
+    if let ["__popup", x, y, width, height, tail @ ..] = args.as_slice() {
+        let anchor = match tail {
+            [] => None,
+            [handle] => Some(handle.parse::<usize>()?),
+            _ => bail!("invalid popup arguments"),
+        };
         let rect = [x.parse()?, y.parse()?, width.parse()?, height.parse()?];
         ensure!(rect[2] > 0 && rect[3] > 0, "invalid popup dimensions");
         unsafe { windows_sys::Win32::System::Console::FreeConsole() };
-        ui::run(Some(rect));
+        ui::run(Some(rect), anchor);
         return Ok(());
     }
     #[cfg(windows)]

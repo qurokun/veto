@@ -6,6 +6,7 @@
 #include <memory>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <filesystem>
 #include <string>
 #include "PluginInterface.h"
@@ -17,7 +18,16 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 namespace {
 constexpr int shield_size = 20;
 constexpr int timer_gap = 3;
-constexpr int side_padding = 4;
+constexpr int side_padding = 6;
+constexpr wchar_t position_key[] = L"Software\\Veto\\Taskbar";
+constexpr wchar_t gap_value[] = L"NotificationAreaGap";
+
+int saved_gap() {
+    DWORD gap = 0, type = 0, bytes = sizeof(gap);
+    if (SHGetValueW(HKEY_CURRENT_USER, position_key, gap_value, &type, &gap, &bytes) != ERROR_SUCCESS ||
+        type != REG_DWORD || bytes != sizeof(gap) || gap > INT_MAX) return 0;
+    return static_cast<int>(gap);
+}
 constexpr wchar_t open_request[] = L"Veto.Taskbar.OpenPanel";
 const UINT open_panel_message = RegisterWindowMessageW(open_request);
 
@@ -103,15 +113,21 @@ struct TimerFont {
 
 class Badge final : public IPluginItem {
     mutable HANDLE popup = nullptr;
-    mutable bool opened_on_launch = false;
+    UINT_PTR hover_timer() const { return reinterpret_cast<UINT_PTR>(this); }
     ULONG_PTR graphics_token = 0;
     IStream* art_stream = nullptr;
     std::unique_ptr<Gdiplus::Bitmap> shields;
     mutable HWND host = nullptr;
     mutable HWND taskbar_child = nullptr;
+    mutable int home_x = -1; // Unshifted host position, in taskbar client pixels.
+    int gap = saved_gap();   // User adjustment, in logical pixels.
     mutable bool hovered = false;
     mutable HWND surface = nullptr;
     RECT surface_bounds{};
+    BadgeTime surface_time{};
+    bool surface_dark = false;
+    int surface_dpi = 0;
+    int surface_item_height = 0;
 
     static LRESULT CALLBACK on_host_event(HWND window, UINT msg, WPARAM wp, LPARAM lp,
                                           UINT_PTR id, DWORD_PTR data) {
@@ -121,26 +137,60 @@ class Badge final : public IPluginItem {
             return 0;
         }
         switch (msg) {
+            case WM_WINDOWPOSCHANGING: {
+                // TrafficMonitor 1.86 places its Win11 host two screen pixels
+                // inside the notification area. Align the whole input window.
+                auto& pos = *reinterpret_cast<WINDOWPOS*>(lp);
+                if (window != badge.taskbar_child || (pos.flags & SWP_NOMOVE)) break;
+                HWND bar = GetAncestor(window, GA_PARENT);
+                HWND tray = FindWindowExW(bar, nullptr, L"TrayNotifyWnd", nullptr);
+                RECT notify{}, current{};
+                if (!GetWindowRect(window, &current)) break;
+                POINT origin{current.left, current.top};
+                if (!ScreenToClient(bar, &origin)) break;
+                const int width = (pos.flags & SWP_NOSIZE) ? current.right - current.left : pos.cx;
+                int base = pos.x;
+                if (tray && GetWindowRect(tray, &notify)) {
+                    POINT boundary{notify.left, notify.top};
+                    if (ScreenToClient(bar, &boundary) && base + width == boundary.x + 2)
+                        base -= 2;
+                }
+                if (pos.x != origin.x || badge.home_x < 0 || width != current.right - current.left)
+                    badge.home_x = std::max(0, base);
+                pos.x = badge.home_x - MulDiv(badge.effective_gap(), GetDpiForWindow(window), 96);
+                break;
+            }
             case WM_MOUSEMOVE:
                 if (!badge.hovered) {
                     TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window, 0};
                     badge.hovered = TrackMouseEvent(&track) != FALSE;
+                    SetTimer(window, badge.hover_timer(), 150, nullptr);
                     InvalidateRect(window, nullptr, FALSE);
                 }
                 break;
+            case WM_TIMER:
+                if (wp != badge.hover_timer()) break;
+                KillTimer(window, wp);
+                if (badge.over_badge() && !(GetKeyState(VK_RBUTTON) & 0x8000))
+                    badge.show_panel(window, true);
+                return 0;
             case WM_MOUSELEAVE:
+                KillTimer(window, badge.hover_timer());
                 badge.hovered = false;
                 [[fallthrough]];
             case WM_SETFOCUS:
             case WM_KILLFOCUS:
+                if (badge.surface && !badge.highlighted()) ShowWindow(badge.surface, SW_HIDE);
                 InvalidateRect(window, nullptr, FALSE);
                 break;
             case WM_NCDESTROY:
+                KillTimer(window, badge.hover_timer());
                 RemovePropW(window, open_request);
                 if (badge.surface) DestroyWindow(badge.surface);
                 badge.surface = nullptr;
                 badge.host = nullptr;
                 badge.taskbar_child = nullptr;
+                badge.home_x = -1;
                 badge.hovered = false;
                 RemoveWindowSubclass(window, on_host_event, id);
                 break;
@@ -165,52 +215,138 @@ class Badge final : public IPluginItem {
                     host = window;
                     taskbar_child = child;
                     SetPropW(window, open_request, reinterpret_cast<HANDLE>(1));
-                    if (!opened_on_launch && open_panel_message) {
-                        opened_on_launch = PostMessageW(window, open_panel_message, 0, 0) != FALSE;
-                    }
+
                 }
                 break;
             }
         }
     }
-    bool highlighted() const {
-        if (hovered || (host && host == GetFocus())) return true;
-        if (!popup || WaitForSingleObject(popup, 0) != WAIT_TIMEOUT) return false;
-        DWORD foreground = 0;
-        GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-        return foreground && foreground == GetProcessId(popup);
+    bool over_badge() const {
+        POINT cursor{};
+        if (host && GetCursorPos(&cursor)) {
+            HWND under = WindowFromPoint(cursor);
+            if (under == host || IsChild(host, under)) return true;
+        }
+        return false;
     }
-    void update_surface(int x, int y, int w, int h, bool dark) {
+    bool highlighted() const {
+        return over_badge() || (popup && WaitForSingleObject(popup, 0) == WAIT_TIMEOUT);
+    }
+    // TrafficMonitor draws the badge on a color-keyed canvas. Leave its ink
+    // transparent in our layered window so the shield and timer keep their colors.
+    static bool paint_highlight(HWND surface, HDC dc, POINT origin, int x, int y,
+                                int w, int h, int height, int dpi, bool dark) {
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -height, 1, 32, BI_RGB};
+        void* bits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap) return false;
+        HDC layer = CreateCompatibleDC(dc);
+        if (!layer) { DeleteObject(bitmap); return false; }
+        HGDIOBJ prev = SelectObject(layer, bitmap);
+        const int offset = (h - height) / 2;
+        const int start = std::max(0, -offset);
+        const int end = std::min(height, h - offset);
+        bool painted = false;
+        if (BitBlt(layer, 0, start, w, end - start, dc, x, y + start + offset, SRCCOPY)) {
+            GdiFlush();
+            auto* pixels = static_cast<DWORD*>(bits);
+            const float edge = dpi / 96.f;
+            const float radius = std::min({4 * edge, w * .5f, height * .5f});
+            const float fill = dark ? 16.f : 128.f;
+            const float upper = dark ? 18.f : 5.f;
+            const float lower = dark ? 35.f : 15.f;
+            for (int row = 0; row < height; ++row) {
+                auto* line = pixels + row * w;
+                const bool has_badge = row >= start && row < end;
+                const DWORD key = has_badge ? (line[0] & 0xffffff) : 0;
+                const float dy = std::abs(row + .5f - height * .5f) - (height * .5f - radius);
+                const float bottom = std::clamp(row + 1.f - (height - edge), 0.f, 1.f);
+                const float stroke = upper + bottom * lower * (1.f - upper / 255.f);
+                for (int col = 0; col < w; ++col) {
+                    if (has_badge && (line[col] & 0xffffff) != key) {
+                        line[col] = 0;
+                        continue;
+                    }
+                    const float dx = std::abs(col + .5f - w * .5f) - (w * .5f - radius);
+                    const float dist = std::hypot(std::max(dx, 0.f), std::max(dy, 0.f))
+                                     + std::min(std::max(dx, dy), 0.f) - radius;
+                    const float outer = std::clamp(.5f - dist, 0.f, 1.f);
+                    const float inner = std::clamp(.5f - dist - edge, 0.f, 1.f);
+                    const float face = fill * inner;
+                    const DWORD alpha = static_cast<DWORD>(std::lround(face + stroke * (outer - inner)));
+                    const DWORD white = dark ? alpha : static_cast<DWORD>(std::lround(face));
+                    line[col] = (alpha << 24) | (white * 0x010101);
+                }
+            }
+            POINT zero{};
+            SIZE size{w, height};
+            BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            painted = UpdateLayeredWindow(surface, nullptr, &origin, &size, layer, &zero,
+                                          0, &blend, ULW_ALPHA) != FALSE;
+        }
+        SelectObject(layer, prev);
+        DeleteDC(layer);
+        DeleteObject(bitmap);
+        return painted;
+    }
+
+    void update_surface(HDC dc, int x, int y, int w, int h, bool dark, BadgeTime value) {
         if (!host || !highlighted()) {
             if (surface && IsWindowVisible(surface)) ShowWindow(surface, SW_HIDE);
             return;
         }
         HWND parent = GetAncestor(taskbar_child, GA_PARENT);
-        if (!parent) return;
-        // The plugin canvas is shorter than a tray button. The nonactivating tint
-        // window covers the full button without taking input away from the badge.
+        if (!parent || w <= 0 || h <= 0) return;
         if (!surface) {
             surface = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                L"STATIC", L"Veto taskbar highlight", WS_POPUP | SS_WHITERECT, 0, 0, 0, 0, host, nullptr,
+                L"STATIC", L"Veto taskbar highlight", WS_POPUP, 0, 0, 0, 0, host, nullptr,
                 GetModuleHandleW(nullptr), nullptr);
             if (!surface) return;
         }
-        const UINT dpi = GetDpiForWindow(host);
+        const int dpi = GetDpiForWindow(host);
         RECT bar{};
-        GetClientRect(parent, &bar);
+        if (!dpi || !GetClientRect(parent, &bar)) return;
         const int height = std::min<int>(MulDiv(40, dpi, 96), bar.bottom);
+        if (height <= 0) return;
         POINT origin{x, y + (h-height)/2};
         ClientToScreen(host, &origin);
         RECT desired{origin.x, origin.y, origin.x+w, origin.y+height};
-        if (!EqualRect(&surface_bounds, &desired) || !IsWindowVisible(surface)) {
-            const int diameter = MulDiv(8, dpi, 96);
-            HRGN region = CreateRoundRectRgn(0, 0, w+1, height+1, diameter, diameter);
-            if (region && !SetWindowRgn(surface, region, FALSE)) DeleteObject(region);
-            SetLayeredWindowAttributes(surface, 0, dark ? 16 : 100, LWA_ALPHA);
-            SetWindowPos(surface, HWND_TOPMOST, origin.x, origin.y, w, height,
-                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (IsWindowVisible(surface) && EqualRect(&surface_bounds, &desired) &&
+            surface_dark == dark && surface_dpi == dpi && surface_item_height == h &&
+            surface_time.remaining == value.remaining && surface_time.has_seconds == value.has_seconds) return;
+        if (paint_highlight(surface, dc, origin, x, y, w, h, height, dpi, dark)) {
+            if (!IsWindowVisible(surface))
+                SetWindowPos(surface, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             surface_bounds = desired;
+            surface_dark = dark;
+            surface_dpi = dpi;
+            surface_item_height = h;
+            surface_time = value;
         }
+    }
+
+    int max_gap() const {
+        const UINT dpi = host ? GetDpiForWindow(host) : 0;
+        return dpi && home_x > 0 ? static_cast<int>(static_cast<long long>(home_x) * 96 / dpi) : 0;
+    }
+    int effective_gap() const { return std::min(gap, max_gap()); }
+
+    void move_badge(int step) {
+        if (!host || host != taskbar_child || home_x < 0) return;
+        const int next = std::clamp(effective_gap() + step, 0, max_gap());
+        RECT rect{};
+        if (!GetWindowRect(host, &rect)) return;
+        POINT origin{rect.left, rect.top};
+        if (!ScreenToClient(GetAncestor(host, GA_PARENT), &origin)) return;
+        const int x = home_x - MulDiv(next, GetDpiForWindow(host), 96);
+        if (!SetWindowPos(host, nullptr, x, origin.y, 0, 0,
+                          SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING)) return;
+        gap = next;
+        const DWORD stored = next;
+        SHSetValueW(HKEY_CURRENT_USER, position_key, gap_value, REG_DWORD, &stored, sizeof(stored));
+        InvalidateRect(host, nullptr, FALSE);
     }
 
     int display_dpi(HDC dc) const {
@@ -274,7 +410,6 @@ public:
         const auto text = label(value);
         const int padding = MulDiv(side_padding, dpi, 96);
         const int left = x + (text.empty() ? (w - size) / 2 : padding);
-        update_surface(x, y, w, h, dark);
         if (shields) {
             using namespace Gdiplus;
             Graphics graphics(dc);
@@ -284,19 +419,18 @@ public:
             const Rect dest(left, y + (h - size) / 2, size, size);
             graphics.DrawImage(shields.get(), dest, value.remaining >= 0 ? tile : 0, 0, tile, tile, UnitPixel);
         }
-        if (text.empty()) {
-            RestoreDC(dc, saved);
-            return;
+        if (!text.empty()) {
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, dark ? RGB(255, 255, 255) : RGB(26, 26, 26));
+            TimerFont font(dc, dpi);
+            RECT text_box{left + size + MulDiv(timer_gap, dpi, 96), y - 1,
+                          x + w - padding - shield_inset(size), y + h - 1};
+            // A rounding difference between measurement and paint can consume a
+            // pixel of padding. Keep the digits intact when they fit in the item.
+            text_box.right = std::max<LONG>(text_box.right, text_box.left + font.width(text));
+            if (text_box.right <= x + w) font.draw(text, text_box);
         }
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, dark ? RGB(255, 255, 255) : RGB(26, 26, 26));
-        TimerFont font(dc, dpi);
-        RECT text_box{left + size + MulDiv(timer_gap, dpi, 96), y - 1,
-                      x + w - padding - shield_inset(size), y + h - 1};
-        // A rounding difference between measurement and paint can consume a
-        // pixel of padding. Keep the digits intact when they fit in the item.
-        text_box.right = std::max<LONG>(text_box.right, text_box.left + font.width(text));
-        if (text_box.right <= x + w) font.draw(text, text_box);
+        update_surface(dc, x, y, w, h, dark, value);
         RestoreDC(dc, saved);
     }
 
@@ -304,17 +438,26 @@ public:
         if (!(flags & MF_TASKBAR_WND)) return 0;
         HWND badge = static_cast<HWND>(window);
         if (type == MT_RCLICKED) {
-            enum { open_veto = 1, exit_widget };
+            KillTimer(badge, hover_timer());
+            enum { open_veto = 1, exit_widget, move_left, move_right };
             POINT at{mouse_x, mouse_y};
             if (!ClientToScreen(badge, &at)) return 1;
             HMENU menu = CreatePopupMenu();
             if (!menu) return 1;
             AppendMenuW(menu, MF_STRING, open_veto, L"Open Veto");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING | (effective_gap() < max_gap() ? 0 : MF_GRAYED), move_left, L"Move left");
+            AppendMenuW(menu, MF_STRING | (effective_gap() > 0 ? 0 : MF_GRAYED), move_right, L"Move right");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, exit_widget, L"Exit taskbar widget");
             SetForegroundWindow(badge);
             const int choice = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                                                 at.x, at.y, badge, nullptr);
             DestroyMenu(menu);
+            if (choice == move_left || choice == move_right) {
+                move_badge(choice == move_left ? 8 : -8);
+                return 1;
+            }
             if (choice == exit_widget) {
                 // Close the current portable host through its normal shutdown path.
                 HWND main = nullptr;
@@ -332,23 +475,52 @@ public:
             if (type == MT_DBCLICKED) return 1;
             if (type != MT_LCLICKED) return 0;
         }
-        return show_panel(badge, type == MT_LCLICKED);
+        return show_panel(badge, false);
     }
 private:
-    int show_panel(HWND badge, bool toggle) const {
-        if (popup && WaitForSingleObject(popup, 0) == WAIT_TIMEOUT) {
+    // The popup is a separate process and can outlive its TrafficMonitor host.
+    // Only Veto's taskbar panel is an untitled GPUI tool window in this executable.
+    static HANDLE find_existing_popup(const std::filesystem::path& exe) {
+        HWND window = nullptr;
+        while ((window = FindWindowExW(nullptr, window, L"Zed::Window", nullptr))) {
+            if (!(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) ||
+                GetWindowTextLengthW(window) != 0) continue;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(window, &pid);
+            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+            if (!process) continue;
+            wchar_t path[32768];
+            DWORD length = ARRAYSIZE(path);
+            if (QueryFullProcessImageNameW(process, 0, path, &length) &&
+                CompareStringOrdinal(path, length, exe.c_str(), -1, TRUE) == CSTR_EQUAL)
+                return process;
+            CloseHandle(process);
+        }
+        return nullptr;
+    }
+
+    int show_panel(HWND badge, bool from_hover) const {
+        wchar_t module[32768];
+        DWORD length = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), module, ARRAYSIZE(module));
+        if (!length || length == ARRAYSIZE(module)) return 0;
+        auto exe = std::filesystem::path(module).parent_path().parent_path() / L"veto.exe";
+        if (popup && WaitForSingleObject(popup, 0) != WAIT_TIMEOUT) {
+            CloseHandle(popup);
+            popup = nullptr;
+        }
+        if (!popup) popup = find_existing_popup(exe);
+        if (popup) {
+            if (from_hover) return 1;
             HWND window = nullptr;
             while ((window = FindWindowExW(nullptr, window, L"Zed::Window", nullptr))) {
                 DWORD pid = 0;
                 GetWindowThreadProcessId(window, &pid);
                 if (pid != GetProcessId(popup) || !IsWindowVisible(window)) continue;
-                if (toggle) PostMessageW(window, WM_CLOSE, 0, 0);
-                else SetForegroundWindow(window);
+                SetForegroundWindow(window);
                 break;
             }
             return 1;
         }
-        if (popup) { CloseHandle(popup); popup = nullptr; }
 
         RECT rect{};
         MONITORINFO monitor{sizeof(MONITORINFO)};
@@ -362,17 +534,14 @@ private:
                                   work.left, work.right - width);
         const long y = std::clamp(std::min(rect.top, work.bottom) - scale(8) - height,
                                   work.top, work.bottom - height);
-        wchar_t module[32768];
-        DWORD length = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), module, ARRAYSIZE(module));
-        if (!length || length == ARRAYSIZE(module)) return 0;
-        auto exe = std::filesystem::path(module).parent_path().parent_path() / L"veto.exe";
         auto command = L"\"" + exe.wstring() + L"\" __popup " + std::to_wstring(x) + L" " +
-            std::to_wstring(y) + L" " + std::to_wstring(width) + L" " + std::to_wstring(height);
+            std::to_wstring(y) + L" " + std::to_wstring(width) + L" " + std::to_wstring(height) +
+            L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(badge));
         STARTUPINFOW startup{sizeof(STARTUPINFOW)};
         PROCESS_INFORMATION process{};
         if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                             nullptr, nullptr, &startup, &process)) return 0;
-        AllowSetForegroundWindow(process.dwProcessId);
+        if (!from_hover) AllowSetForegroundWindow(process.dwProcessId);
         CloseHandle(process.hThread);
         popup = process.hProcess;
         return 1;
