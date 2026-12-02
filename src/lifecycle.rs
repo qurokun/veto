@@ -19,6 +19,7 @@ use windows_sys::{
     core::w,
 };
 mod host;
+mod notification;
 pub use host::dispatch;
 pub(super) const PIPE: &str = r"\\.\pipe\veto.control.v1";
 const LIMIT: usize = 2 * 1024 * 1024;
@@ -252,6 +253,9 @@ pub fn start(minutes: u32) -> Result<()> {
         active.is_none_or(|port| port == addr.port()),
         "stop the active port before changing ports"
     );
+    if active.is_none() || minutes > 0 {
+        notification::forget_action(&dir)?;
+    }
     // Bind and verify ownership of the port before routing browser traffic to it.
     let activate = |minutes| {
         request(
@@ -272,11 +276,30 @@ pub fn start(minutes: u32) -> Result<()> {
     }
     if minutes > 0 {
         activate(minutes).context("Protection is active; could not confirm the time lock")?;
+        // Starting again can extend a lock, but cannot shorten the service's deadline.
+        let (_, remaining_minutes, remaining_seconds) =
+            status(pid).context("Time lock is active; could not read its notification deadline")?;
+        if remaining_minutes > 0 {
+            notification::schedule(&dir, remaining_seconds.unwrap_or(remaining_minutes * 60))
+                .context("Time lock is active; Windows could not schedule its notification")?;
+        }
     }
     Ok(())
 }
 pub fn stop() -> Result<()> {
     let _lock = lock_client()?;
+    stop_locked()
+}
+
+pub fn stop_from_notification(uri: &str) -> Result<()> {
+    let _lock = lock_client()?;
+    if notification::matches_action(&crate::data_dir()?, uri)? && state()? == State::Running {
+        stop_locked()?;
+    }
+    Ok(())
+}
+
+fn stop_locked() -> Result<()> {
     let dir = crate::data_dir()?;
     let mut addr = crate::endpoint()?;
     if let Some(pid) = profile_service()? {
@@ -285,5 +308,6 @@ pub fn stop() -> Result<()> {
         }
         request(pid, &Command::Stop)?;
     }
-    crate::routing::set(&dir, &addr.to_string(), false)
+    crate::routing::set(&dir, &addr.to_string(), false)?;
+    notification::forget_action(&dir)
 }

@@ -16,6 +16,28 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     #[cfg(windows)]
+    if let ["__timer_action", uri] = args.as_slice() {
+        use windows_sys::{
+            Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+            core::w,
+        };
+        unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+        if let Err(error) = veto::lifecycle::stop_from_notification(uri) {
+            let message: Vec<u16> = format!("ブロック停止を完了できませんでした。\n{error:#}\0")
+                .encode_utf16()
+                .collect();
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    message.as_ptr(),
+                    w!("Veto"),
+                    MB_OK | MB_ICONERROR,
+                )
+            };
+        }
+        return Ok(());
+    }
+    #[cfg(windows)]
     if matches!(args.as_slice(), [] | ["ui"]) {
         unsafe { windows_sys::Win32::System::Console::FreeConsole() };
         ui::run(None);
