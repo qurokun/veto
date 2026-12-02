@@ -278,7 +278,6 @@ impl Countdown {
 #[derive(Clone, Copy, PartialEq)]
 enum SessionOperation {
     Start,
-    Lock,
     Stop,
     Restore,
 }
@@ -287,7 +286,6 @@ impl SessionOperation {
     fn label(self) -> &'static str {
         match self {
             Self::Start => "Starting…",
-            Self::Lock => "Locking…",
             Self::Stop => "Stopping…",
             Self::Restore => "Restoring…",
         }
@@ -330,6 +328,8 @@ impl Panel {
                 if rules != self.rules || state != self.state {
                     if state != self.state {
                         self.countdown = None;
+                        self.editing_duration = false;
+                        self.picker = None;
                     }
                     self.show_sites &= !rules.is_empty();
                     self.rules = rules;
@@ -405,22 +405,20 @@ impl Panel {
     fn can_change_session(&self) -> bool {
         self.pending.is_none() && !matches!(self.state, State::Locked(_))
     }
-    fn change_session(&mut self, start: bool, cx: &mut Context<Self>) {
+    fn change_session(&mut self, cx: &mut Context<Self>) {
         if !self.can_change_session() {
             return;
         }
         if self.countdown.is_some() {
-            if start {
-                self.countdown = None;
-                cx.notify();
-            }
+            self.countdown = None;
+            cx.notify();
             return;
         }
         let minutes = self.duration.total();
         self.editing_duration = false;
         self.picker = None;
         self.error = None;
-        if start {
+        if self.state == State::Stopped {
             let started = Instant::now();
             let task = cx.spawn(async move |view, cx| {
                 for tick in 1..=START_DELAY.as_secs() {
@@ -450,7 +448,6 @@ impl Panel {
     }
     fn run_session(&mut self, start: bool, minutes: u32, cx: &mut Context<Self>) {
         self.pending = Some(match (start, self.state) {
-            (true, State::Running) => SessionOperation::Lock,
             (true, _) => SessionOperation::Start,
             (false, State::Incomplete) => SessionOperation::Restore,
             (false, _) => SessionOperation::Stop,
@@ -1376,7 +1373,10 @@ impl Render for Panel {
                                     (h, 0) => format!("{h} h"),
                                     (h, m) => format!("{h} h {m} min"),
                                 };
-                                let edit = self.editing_duration;
+                                let enabled = self.state == State::Stopped
+                                    && self.countdown.is_none()
+                                    && self.pending.is_none();
+                                let edit = enabled && self.editing_duration;
                                 self.duration_reveal
                                     .retarget(if edit { 1. } else { 0. }, self.motion);
                                 let reveal = self.duration_reveal.frame(window);
@@ -1390,6 +1390,7 @@ impl Render for Panel {
                                     .items_center()
                                     .rounded_full()
                                     .bg(p.secondary_glass.surface(12))
+                                    .when(!enabled, |chip| chip.opacity(0.55))
                                     .when_some(self.glass.clone(), |chip, lens| {
                                         chip.child(
                                             canvas(
@@ -1428,7 +1429,6 @@ impl Render for Panel {
                                             .flex_1()
                                             .justify_between()
                                             .rounded_full()
-                                            .cursor_pointer()
                                             .text_sm()
                                             .when(!edit, |button| {
                                                 button.child(animated_text(
@@ -1440,19 +1440,16 @@ impl Render for Panel {
                                                 ))
                                             })
                                             .child(step_chevron(edit, p.ink))
-                                            .when(
-                                                self.countdown.is_none() && self.pending.is_none(),
-                                                |button| {
-                                                    button.on_click(cx.listener(
-                                                        |view, _, _, cx| {
-                                                            view.editing_duration =
-                                                                !view.editing_duration;
-                                                            view.picker = None;
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                },
-                                            ),
+                                            .when(enabled, |button| {
+                                                button.cursor_pointer().on_click(cx.listener(
+                                                    |view, _, _, cx| {
+                                                        view.editing_duration =
+                                                            !view.editing_duration;
+                                                        view.picker = None;
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                            }),
                                     );
                                 row.child(selector)
                             },
@@ -1461,12 +1458,8 @@ impl Render for Panel {
                             button(
                                 p,
                                 "toggle",
-                                self.pending
-                                    .filter(|op| *op != SessionOperation::Lock)
-                                    .map_or(action, SessionOperation::label),
-                                self.countdown
-                                    .as_ref()
-                                    .filter(|_| self.state == State::Stopped),
+                                self.pending.map_or(action, SessionOperation::label),
+                                self.countdown.as_ref(),
                                 true,
                                 window,
                                 cx,
@@ -1474,39 +1467,9 @@ impl Render for Panel {
                             )
                             .px_2()
                             .when(self.state != State::Incomplete, |b| b.px(px(4.)).w(px(66.)))
-                            .when(
-                                self.can_change_session()
-                                    && (self.countdown.is_none() || self.state == State::Stopped),
-                                |b| {
-                                    b.on_click(cx.listener(|v, _, _, cx| {
-                                        v.change_session(v.state == State::Stopped, cx)
-                                    }))
-                                },
-                            ),
-                        )
-                        .when(
-                            self.state == State::Running && self.duration.total() > 0,
-                            |row| {
-                                row.child(
-                                    button(
-                                        p,
-                                        "lock-running",
-                                        self.pending
-                                            .filter(|op| *op == SessionOperation::Lock)
-                                            .map_or("Lock", SessionOperation::label),
-                                        self.countdown.as_ref(),
-                                        false,
-                                        window,
-                                        cx,
-                                        self.motion,
-                                    )
-                                    .px(px(4.))
-                                    .w(px(66.))
-                                    .on_click(
-                                        cx.listener(|v, _, _, cx| v.change_session(true, cx)),
-                                    ),
-                                )
-                            },
+                            .when(self.can_change_session(), |b| {
+                                b.on_click(cx.listener(|v, _, _, cx| v.change_session(cx)))
+                            }),
                         ),
                 )
             })

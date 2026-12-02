@@ -24,13 +24,13 @@ use windows_sys::{
 const APP_ID: &HSTRING = h!("qurokun.Veto");
 const STOP_URI: &str = "qurokun-veto://stop/";
 const ACTION_FILE: &str = "timer-action";
-const TIMER_TITLE: &str = "タイマーが終了しました";
-const TIMER_BODY: &str = "ブロックを続ける場合は、そのまま閉じてください。";
+const TIMER_TITLE: &str = "Timer finished";
+const TIMER_BODY: &str = "Sites stay blocked until you stop blocking.";
 const ICON: &[u8] = include_bytes!("../../assets/veto.png");
 
 fn timer_content(token: &str) -> String {
     format!(
-        r#"<toast scenario="reminder"><visual><binding template="ToastGeneric"><text>{TIMER_TITLE}</text><text>{TIMER_BODY}</text></binding></visual><actions><action content="ブロック停止" activationType="protocol" arguments="{STOP_URI}{token}"/><action content="閉じる" activationType="system" arguments="dismiss"/></actions></toast>"#
+        r#"<toast scenario="reminder"><visual><binding template="ToastGeneric"><text>{TIMER_TITLE}</text><text>{TIMER_BODY}</text></binding></visual><actions><action content="Stop blocking" activationType="protocol" arguments="{STOP_URI}{token}"/><action content="Dismiss" activationType="system" arguments="dismiss"/></actions></toast>"#
     )
 }
 
@@ -207,8 +207,7 @@ mod tests {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let id = h!("time-lock-test");
         let token = format!("{:032x}", GUID::new()?.to_u128());
-        let message =
-            timer_content(&token).replace(TIMER_TITLE, &format!("【テスト】{TIMER_TITLE}"));
+        let message = timer_content(&token).replace(TIMER_TITLE, &format!("[Test] {TIMER_TITLE}"));
         schedule_at(now + 120, id, &message)?;
         schedule_at(now + 12, id, &message)?;
         schedule_at(now + 12, id, &message)?;
@@ -236,8 +235,8 @@ mod tests {
                             .to_string(),
                         TIMER_BODY
                     );
-                    xml.SelectSingleNode(&format!("/toast/actions/action[@activationType='protocol' and @content='ブロック停止' and @arguments='{STOP_URI}{token}']").into())?;
-                    xml.SelectSingleNode(h!("/toast/actions/action[@activationType='system' and @content='閉じる' and @arguments='dismiss']"))?;
+                    xml.SelectSingleNode(&format!("/toast/actions/action[@activationType='protocol' and @content='Stop blocking' and @arguments='{STOP_URI}{token}']").into())?;
+                    xml.SelectSingleNode(h!("/toast/actions/action[@activationType='system' and @content='Dismiss' and @arguments='dismiss']"))?;
                     history
                         .RemoveGroupedTagWithId(id, h!("timers"), APP_ID)
                         .context("Dismiss the delivered test notification")?;

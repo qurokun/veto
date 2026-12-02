@@ -23,7 +23,7 @@ fn main() -> Result<()> {
         };
         unsafe { windows_sys::Win32::System::Console::FreeConsole() };
         if let Err(error) = veto::lifecycle::stop_from_notification(uri) {
-            let message: Vec<u16> = format!("ブロック停止を完了できませんでした。\n{error:#}\0")
+            let message: Vec<u16> = format!("Could not stop blocking.\n{error:#}\0")
                 .encode_utf16()
                 .collect();
             unsafe {
