@@ -97,12 +97,22 @@ pub(super) fn add_filters(guard: &Guard, sub: GUID) -> Result<()> {
     ];
     if let Some(ui) = installed_id(&dir, "Surfshark.exe")? {
         for layer in layers {
-            for remote in [443, 7474] {
+            // Surfshark 7 checks these six ports from its UI to select
+            // protocols and locations. Keep its existing TCP 7474 access too.
+            for (transport, remote) in [
+                (6, 1443),
+                (6, 443),
+                (6, 80),
+                (6, 17000),
+                (17, 51820),
+                (17, 1194),
+                (6, 7474),
+            ] {
                 guard.filter(
                     sub,
                     layer,
                     true,
-                    &mut [ui.condition(), protocol(6), port(remote)],
+                    &mut [ui.condition(), protocol(transport), port(remote)],
                 )?;
             }
         }
