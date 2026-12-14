@@ -196,11 +196,15 @@ fn status(pid: u32) -> Result<(Option<u16>, u64, Option<u64>)> {
 fn endpoint(port: u16) -> SocketAddrV4 {
     SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port)
 }
-pub fn guard_active() -> Result<bool> {
+/// Use the running service's port, which may differ from this process's VETO_PORT.
+pub fn active_proxy() -> Result<Option<SocketAddrV4>> {
     Ok(match profile_service()? {
-        Some(pid) => status(pid)?.0.is_some(),
-        None => false,
+        Some(pid) => status(pid)?.0.map(endpoint),
+        None => None,
     })
+}
+pub fn guard_active() -> Result<bool> {
+    Ok(active_proxy()?.is_some())
 }
 pub fn state() -> Result<State> {
     Ok(state_with_lock_seconds()?.0)

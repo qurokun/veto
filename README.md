@@ -20,6 +20,25 @@ When the time lock ends, you can stop blocking directly from the Windows notific
 
 Apps that ignore the Windows proxy may lose connectivity while blocking is active.
 
+## Bionic (LM Studio) shows an empty model catalog
+
+Bionic's model catalog and update checks can fail while Veto is blocking.
+To enable the proxy for Bionic and its child processes, run these commands as your normal Windows user.
+
+```powershell
+cargo build --release --locked --bin veto-bionic
+.\install-bionic.ps1
+```
+
+The installer backs up the standard Bionic desktop and Start menu shortcuts under
+`%LOCALAPPDATA%\Veto\Bionic` and points them to the launcher. It expects Bionic in
+`%LOCALAPPDATA%\Programs\Bionic`. Run `.\install-bionic.ps1 -Restore` to restore the shortcuts.
+
+Fully quit Bionic from the system tray and reopen it from either shortcut after
+installation and whenever you start or stop blocking. The launcher checks Veto
+at startup, sets Node's HTTP and HTTPS proxy only while blocking is active, and
+keeps localhost connections direct. Launching Bionic.exe directly skips this setup.
+
 ## Codex Remote shows this PC as offline
 
 While Veto is blocking, Codex Remote can appear offline in the ChatGPT mobile app if its WebSocket tries to connect directly. On the affected PC, enable the Windows system proxy in Codex:
